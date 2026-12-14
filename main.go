@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/dustedcodes/xscrub/internal/out"
 )
 
 // version is overwritten at build time via -ldflags "-X main.version=...".
@@ -39,15 +41,15 @@ Run "xscrub <command> -h" for the flags of a command.
 
 func main() {
 	if err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "xscrub:", err)
+		// If stderr itself is broken there is nowhere left to report that.
+		out.New(os.Stderr).Println("xscrub:", err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		fmt.Fprint(stderr, usage)
-		return nil
+		return printUsage(stderr)
 	}
 	switch args[0] {
 	case "estimate":
@@ -61,13 +63,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "logout":
 		return cmdLogout(args[1:], stdout, stderr)
 	case "version", "-version", "--version":
-		fmt.Fprintln(stdout, version)
-		return nil
+		p := out.New(stdout)
+		p.Println(version)
+		return p.Err()
 	case "help", "-h", "-help", "--help":
-		fmt.Fprint(stdout, usage)
-		return nil
+		return printUsage(stdout)
 	default:
-		fmt.Fprint(stderr, usage)
+		if err := printUsage(stderr); err != nil {
+			return err
+		}
 		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+func printUsage(w io.Writer) error {
+	p := out.New(w)
+	p.Print(usage)
+	return p.Err()
 }

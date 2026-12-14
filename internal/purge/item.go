@@ -13,10 +13,14 @@ import (
 type Kind string
 
 const (
-	KindPost   Kind = "post"
-	KindReply  Kind = "reply"
+	// KindPost is an original post.
+	KindPost Kind = "post"
+	// KindReply is a reply to another post.
+	KindReply Kind = "reply"
+	// KindRepost is a repost (retweet) of someone else's post.
 	KindRepost Kind = "repost"
-	KindLike   Kind = "like"
+	// KindLike is a like of a post.
+	KindLike Kind = "like"
 )
 
 // PostKinds are removed by "xscrub purge", in this order. Likes have their
@@ -66,7 +70,7 @@ func Likes(a *archive.Archive) []Item {
 // "posts,replies", or "all".
 func ParseKinds(s string) (map[Kind]bool, error) {
 	out := map[Kind]bool{}
-	for _, f := range strings.Split(s, ",") {
+	for f := range strings.SplitSeq(s, ",") {
 		switch strings.ToLower(strings.TrimSpace(f)) {
 		case "":
 		case "all":

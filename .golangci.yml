@@ -1,0 +1,57 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    # Security & correctness
+    - gosec
+    - bodyclose
+    - errorlint
+    - forcetypeassert
+    - nilerr
+    - nilnil
+    - copyloopvar
+    - sloglint
+    - spancheck
+    # Modernization & style
+    - modernize
+    - gocritic
+    - revive
+    - misspell
+    - unconvert
+    - unparam
+    - thelper
+    - nolintlint
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    gosec:
+      config:
+        global:
+          audit: true
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -2,6 +2,7 @@ package xapi
 
 import (
 	"context"
+	"crypto/fips140"
 	"encoding/json"
 	"errors"
 	"math"
@@ -28,24 +29,62 @@ func TestSignatureMatchesXDocs(t *testing.T) {
 		"oauth_token":            {"370773112-GmHxMAgYyLbNEtIKZeRNFsMKPR9EyMZeS9weJAEb"},
 		"oauth_version":          {"1.0"},
 	}
-	got := sign(signatureBase("POST", u, params),
+	got, err := sign(signatureBase("POST", u, params),
 		"kAcSOqF21Fu85e7zjz7ZN2U4ZRhfV3WpwPAoE3Z7kBw",
 		"LswwdoUaIvS8ltyTt5jkRh4J50vUPVVHtR2YPi5kE")
+	if fips140.Enforced() {
+		if !errors.Is(err, errOAuth1FIPS) {
+			t.Fatalf("in FIPS 140-only mode: err = %v, want errOAuth1FIPS", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	if want := "hCtSmYh+iHYCEqBWrE7C7hYmtUk="; got != want {
 		t.Errorf("signature = %s, want %s", got, want)
 	}
 }
 
+func TestOAuth1Authorize(t *testing.T) {
+	req := httptest.NewRequest(http.MethodDelete, "https://api.x.com/2/tweets/1?x=y", nil)
+	err := Credentials{"ck", "cs", "at", "as"}.Authorize(t.Context(), req)
+	if fips140.Enforced() {
+		if !errors.Is(err, purge.ErrFatal) || !errors.Is(err, errOAuth1FIPS) {
+			t.Fatalf("in FIPS 140-only mode: err = %v, want fatal errOAuth1FIPS", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := req.Header.Get("Authorization")
+	for _, want := range []string{"OAuth ", `oauth_consumer_key="ck"`, `oauth_token="at"`, `oauth_signature_method="HMAC-SHA1"`, "oauth_signature="} {
+		if !strings.Contains(h, want) {
+			t.Errorf("Authorization header %q missing %q", h, want)
+		}
+	}
+}
+
+// bearer is a test Authorizer, so client tests don't depend on OAuth 1.0a
+// (and its HMAC-SHA1, which FIPS 140-only mode forbids).
+type bearer string
+
+func (b bearer) Authorize(_ context.Context, req *http.Request) error {
+	req.Header.Set("Authorization", "Bearer "+string(b))
+	return nil
+}
+
 func newTestClient(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "OAuth ") {
-			t.Errorf("missing OAuth header on %s", r.URL.Path)
+		if r.Header.Get("Authorization") != "Bearer test" {
+			t.Errorf("missing Authorization header on %s", r.URL.Path)
 		}
 		h(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	c := New(Credentials{"ck", "cs", "at", "as"}, Prices{Delete: 0.01, Like: 0.015, UserRead: 0.01})
+	c := New(bearer("test"), Prices{Delete: 0.01, Like: 0.015, UserRead: 0.01})
 	c.BaseURL = srv.URL
 	return c
 }
@@ -147,4 +186,18 @@ func TestLikeAndUnlike(t *testing.T) {
 	if want := 0.01 + 2*0.015 + 0.01; math.Abs(c.Spent()-want) > 1e-9 {
 		t.Errorf("spent = %v, want %v", c.Spent(), want)
 	}
+}
+
+func FuzzClassify(f *testing.F) {
+	f.Add(200, []byte(`{"data":{"deleted":true}}`))
+	f.Add(200, []byte(`{"errors":[{"type":"https://api.x.com/2/problems/resource-not-found"}]}`))
+	f.Add(403, []byte(`{"type":"https://api.x.com/2/problems/client-forbidden"}`))
+	f.Add(429, []byte(``))
+	f.Add(500, []byte(`<html>`))
+	f.Fuzz(func(t *testing.T, status int, body []byte) {
+		err := classify(status, http.Header{}, body)
+		if status >= 300 && err == nil {
+			t.Fatalf("HTTP %d classified as success", status)
+		}
+	})
 }

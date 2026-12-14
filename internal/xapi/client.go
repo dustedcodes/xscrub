@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dustedcodes/xscrub/internal/httpx"
 	"github.com/dustedcodes/xscrub/internal/purge"
 )
 
@@ -46,7 +47,6 @@ type Client struct {
 	BaseURL string
 	Auth    Authorizer
 	Prices  Prices
-	Now     func() time.Time
 
 	mu     sync.Mutex
 	userID string
@@ -60,7 +60,6 @@ func New(auth Authorizer, prices Prices) *Client {
 		BaseURL: DefaultBaseURL,
 		Auth:    auth,
 		Prices:  prices,
-		Now:     time.Now,
 	}
 }
 
@@ -89,8 +88,8 @@ func (c *Client) UserID(ctx context.Context) (string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &r); err != nil || r.Data.ID == "" {
-		return "", fmt.Errorf("%w: unexpected /2/users/me response: %s", purge.ErrFatal, purge.Snippet(body))
+	if err = json.Unmarshal(body, &r); err != nil || r.Data.ID == "" {
+		return "", fmt.Errorf("%w: unexpected /2/users/me response: %s", purge.ErrFatal, httpx.Snippet(body))
 	}
 	c.mu.Lock()
 	c.userID = r.Data.ID
@@ -150,7 +149,7 @@ func (c *Client) call(ctx context.Context, method, p string, payload any, price 
 			return nil, err
 		}
 		// A JSON body is not part of the OAuth 1.0a signature.
-		if err := c.Auth.Authorize(ctx, req); err != nil {
+		if err = c.Auth.Authorize(ctx, req); err != nil {
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "xscrub")
@@ -158,33 +157,28 @@ func (c *Client) call(ctx context.Context, method, p string, payload any, price 
 			req.Header.Set("Content-Type", "application/json")
 		}
 
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		resp, err := httpx.Do(c.HTTP, req, 1<<20)
 		if err != nil {
 			return nil, err
 		}
 
 		// An OAuth 2.0 access token can be revoked or expire early: refresh
 		// it once and try again.
-		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+		if resp.Status == http.StatusUnauthorized && attempt == 0 {
 			if r, ok := c.Auth.(refresher); ok {
-				if err := r.ForceRefresh(ctx); err != nil {
+				if err = r.ForceRefresh(ctx); err != nil {
 					return nil, err
 				}
 				continue
 			}
 		}
 
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if resp.Status >= 200 && resp.Status < 300 {
 			c.mu.Lock()
 			c.spent += price
 			c.mu.Unlock()
 		}
-		return respBody, c.check(resp.StatusCode, resp.Header, respBody)
+		return resp.Body, classify(resp.Status, resp.Header, resp.Body)
 	}
 }
 
@@ -192,27 +186,29 @@ func (c *Client) call(ctx context.Context, method, p string, payload any, price 
 // request would fail.
 var fatalProblems = []string{"client-forbidden", "unsupported-authentication", "oauth1-permissions", "client-not-enrolled"}
 
-func (c *Client) check(status int, h http.Header, body []byte) error {
+// classify turns an X API response into nil or one of the purge errors. It
+// must never panic, whatever the API sends back.
+func classify(status int, h http.Header, body []byte) error {
 	switch {
 	case status == http.StatusTooManyRequests:
-		return &purge.RateLimitError{Reset: purge.ResetFromHeader(h, c.Now(), 15*time.Minute)}
+		return &purge.RateLimitError{Reset: httpx.ResetTime(h, time.Now(), 15*time.Minute)}
 	case status == http.StatusNotFound:
 		return purge.ErrGone
 	case status == http.StatusPaymentRequired:
-		return fmt.Errorf("%w: X API says payment required; top up your credits (HTTP 402): %s", purge.ErrFatal, purge.Snippet(body))
+		return fmt.Errorf("%w: the X API says payment required; top up your credits (HTTP 402): %s", purge.ErrFatal, httpx.Snippet(body))
 	case status == http.StatusUnauthorized:
-		return fmt.Errorf("%w: X API rejected your credentials (HTTP 401): %s", purge.ErrFatal, purge.Snippet(body))
+		return fmt.Errorf("%w: the X API rejected your credentials (HTTP 401): %s", purge.ErrFatal, httpx.Snippet(body))
 	case status == http.StatusForbidden:
 		for _, p := range fatalProblems {
 			if bytes.Contains(body, []byte(p)) {
-				return fmt.Errorf("%w: X API refused the request (HTTP 403); check that the app has read+write user access: %s",
-					purge.ErrFatal, purge.Snippet(body))
+				return fmt.Errorf("%w: the X API refused the request (HTTP 403); check that the app has read+write user access: %s",
+					purge.ErrFatal, httpx.Snippet(body))
 			}
 		}
 		// Otherwise it's about this one post, e.g. from a protected account.
-		return fmt.Errorf("X API: HTTP 403: %s", purge.Snippet(body))
+		return fmt.Errorf("the X API refused the request (HTTP 403): %s", httpx.Snippet(body))
 	case status >= 300:
-		return fmt.Errorf("X API: HTTP %d: %s", status, purge.Snippet(body))
+		return fmt.Errorf("the X API request failed (HTTP %d): %s", status, httpx.Snippet(body))
 	}
 
 	var r struct {
@@ -228,7 +224,7 @@ func (c *Client) check(status int, h http.Header, body []byte) error {
 		if strings.Contains(e.Type, "resource-not-found") {
 			return purge.ErrGone
 		}
-		return fmt.Errorf("X API: %s: %s", e.Title, e.Detail)
+		return fmt.Errorf("the X API returned an error: %s: %s", e.Title, e.Detail)
 	}
 	return nil
 }

@@ -52,3 +52,31 @@ func TestLoadRejectsNonArchive(t *testing.T) {
 		t.Fatal("expected error for data/ without tweets or likes")
 	}
 }
+
+func FuzzLoad(f *testing.F) {
+	f.Add([]byte(`window.YTD.tweets.part0 = [{"tweet":{"id_str":"1","full_text":"hi"}}]`),
+		[]byte(`window.YTD.like.part0 = [{"like":{"tweetId":"2"}}]`))
+	f.Add([]byte(`window.YTD.tweets.part0 = [];`), []byte(`=`))
+	f.Add([]byte(`no equals sign`), []byte(`window.YTD.like.part0 = {"not":"an array"}`))
+	f.Fuzz(func(t *testing.T, tweets, likes []byte) {
+		a, err := Load(fstest.MapFS{
+			"data/tweets.js": {Data: tweets},
+			"data/like.js":   {Data: likes},
+		})
+		if err != nil {
+			return
+		}
+		seen := map[string]bool{}
+		for _, tw := range a.Tweets {
+			if tw.ID == "" || seen[tw.ID] {
+				t.Fatalf("empty or duplicate tweet ID %q", tw.ID)
+			}
+			seen[tw.ID] = true
+		}
+		for _, l := range a.Likes {
+			if l.TweetID == "" {
+				t.Fatal("empty like ID")
+			}
+		}
+	})
+}

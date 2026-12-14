@@ -49,6 +49,7 @@ type fakeX struct {
 }
 
 func (f *fakeX) handler(t *testing.T) http.HandlerFunc {
+	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()

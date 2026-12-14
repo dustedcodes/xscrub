@@ -48,7 +48,7 @@ var (
 )
 
 // Open reads an archive from a .zip file or an extracted folder.
-func Open(p string) (*Archive, error) {
+func Open(p string) (a *Archive, err error) {
 	info, err := os.Stat(p)
 	if err != nil {
 		return nil, err
@@ -60,7 +60,11 @@ func Open(p string) (*Archive, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open archive %s: %w", p, err)
 	}
-	defer zr.Close()
+	defer func() {
+		if cerr := zr.Close(); cerr != nil && err == nil {
+			a, err = nil, fmt.Errorf("close archive %s: %w", p, cerr)
+		}
+	}()
 	return Load(&zr.Reader)
 }
 
@@ -147,11 +151,11 @@ func readYTD(fsys fs.FS, name string, v any) error {
 	if err != nil {
 		return err
 	}
-	i := bytes.IndexByte(b, '=')
-	if i < 0 {
+	_, payload, found := bytes.Cut(b, []byte("="))
+	if !found {
 		return fmt.Errorf("%s: unexpected format", name)
 	}
-	payload := bytes.TrimRight(bytes.TrimSpace(b[i+1:]), ";")
+	payload = bytes.TrimRight(bytes.TrimSpace(payload), ";")
 	if err := json.Unmarshal(payload, v); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}

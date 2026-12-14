@@ -7,20 +7,20 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dustedcodes/xscrub/internal/httpx"
 	"github.com/dustedcodes/xscrub/internal/purge"
 )
 
 // X's OAuth 2.0 endpoints, and the redirect URL xscrub listens on during login.
 const (
 	DefaultAuthURL     = "https://x.com/i/oauth2/authorize"
-	DefaultTokenURL    = "https://api.x.com/2/oauth2/token"
+	DefaultTokenURL    = "https://api.x.com/2/oauth2/token" //nolint:gosec // G101: an endpoint URL, not a credential.
 	DefaultRevokeURL   = "https://api.x.com/2/oauth2/revoke"
 	DefaultRedirectURL = "http://127.0.0.1:8765/callback"
 )
@@ -49,7 +49,6 @@ type OAuth2Config struct {
 	TokenURL     string
 	RevokeURL    string
 	HTTP         *http.Client
-	Now          func() time.Time
 }
 
 // NewOAuth2Config returns a config for X's production endpoints.
@@ -65,7 +64,6 @@ func NewOAuth2Config(clientID, clientSecret, redirectURL string) OAuth2Config {
 		TokenURL:     DefaultTokenURL,
 		RevokeURL:    DefaultRevokeURL,
 		HTTP:         &http.Client{Timeout: 30 * time.Second},
-		Now:          time.Now,
 	}
 }
 
@@ -109,7 +107,7 @@ func (c OAuth2Config) Revoke(ctx context.Context, token, hint string) error {
 		return err
 	}
 	if status != http.StatusOK {
-		return fmt.Errorf("revoking %s: HTTP %d: %s", hint, status, purge.Snippet(body))
+		return fmt.Errorf("revoking %s: HTTP %d: %s", hint, status, httpx.Snippet(body))
 	}
 	return nil
 }
@@ -120,10 +118,10 @@ func (c OAuth2Config) tokenRequest(ctx context.Context, form url.Values) (*Token
 		return nil, err
 	}
 	if status != http.StatusOK {
-		err := fmt.Errorf("X token request failed (HTTP %d): %s", status, purge.Snippet(body))
+		err := fmt.Errorf("the X token request failed (HTTP %d): %s", status, httpx.Snippet(body))
 		if status == http.StatusBadRequest || status == http.StatusUnauthorized {
 			// invalid_grant, invalid_client: retrying won't help.
-			return nil, fmt.Errorf("%w: %v", purge.ErrFatal, err)
+			return nil, fmt.Errorf("%w: %w", purge.ErrFatal, err)
 		}
 		return nil, err
 	}
@@ -134,11 +132,11 @@ func (c OAuth2Config) tokenRequest(ctx context.Context, form url.Values) (*Token
 		Scope        string `json:"scope"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil || r.AccessToken == "" {
-		return nil, fmt.Errorf("unexpected token response: %s", purge.Snippet(body))
+		return nil, fmt.Errorf("unexpected token response: %s", httpx.Snippet(body))
 	}
 	t := &Token{ClientID: c.ClientID, AccessToken: r.AccessToken, RefreshToken: r.RefreshToken, Scope: r.Scope}
 	if r.ExpiresIn > 0 {
-		t.Expiry = c.now().Add(time.Duration(r.ExpiresIn) * time.Second)
+		t.Expiry = time.Now().Add(time.Duration(r.ExpiresIn) * time.Second)
 	}
 	return t, nil
 }
@@ -158,20 +156,8 @@ func (c OAuth2Config) post(ctx context.Context, endpoint string, form url.Values
 	if httpc == nil {
 		httpc = http.DefaultClient
 	}
-	resp, err := httpc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	return resp.StatusCode, body, err
-}
-
-func (c OAuth2Config) now() time.Time {
-	if c.Now != nil {
-		return c.Now()
-	}
-	return time.Now()
+	resp, err := httpx.Do(httpc, req, 1<<20)
+	return resp.Status, resp.Body, err
 }
 
 // OAuth2 authorizes API requests with a user access token and refreshes it
@@ -195,7 +181,7 @@ func NewOAuth2(cfg OAuth2Config, tok *Token, save func(*Token) error) *OAuth2 {
 func (a *OAuth2) Authorize(ctx context.Context, req *http.Request) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.tok.Expiry.IsZero() && a.Config.now().After(a.tok.Expiry.Add(-time.Minute)) {
+	if !a.tok.Expiry.IsZero() && time.Now().After(a.tok.Expiry.Add(-time.Minute)) {
 		if err := a.refreshLocked(ctx); err != nil {
 			return err
 		}
@@ -225,7 +211,7 @@ func (a *OAuth2) refreshLocked(ctx context.Context) error {
 	a.tok = t
 	if a.Save != nil {
 		if err := a.Save(t); err != nil {
-			return fmt.Errorf("%w: saving the refreshed X token: %v", purge.ErrFatal, err)
+			return fmt.Errorf("%w: saving the refreshed X token: %w", purge.ErrFatal, err)
 		}
 	}
 	return nil

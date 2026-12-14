@@ -23,7 +23,7 @@ type entry struct {
 // Read returns the keys recorded in the file at path. A missing file is empty.
 func Read(path string) (map[string]bool, error) {
 	done := map[string]bool{}
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // G304: the progress file path is chosen by the local user running the CLI.
 	if errors.Is(err, fs.ErrNotExist) {
 		return done, nil
 	}
@@ -54,21 +54,32 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600) //nolint:gosec // G304: the progress file path is chosen by the local user running the CLI.
 	if err != nil {
 		return nil, err
 	}
-	// Make sure a crash-truncated last line doesn't swallow the next entry.
-	if info, err := f.Stat(); err == nil && info.Size() > 0 {
-		last := make([]byte, 1)
-		if _, err := f.ReadAt(last, info.Size()-1); err == nil && last[0] != '\n' {
-			if _, err := f.Write([]byte("\n")); err != nil {
-				f.Close()
-				return nil, err
-			}
-		}
+	if err = terminateLastLine(f); err != nil {
+		return nil, errors.Join(err, f.Close())
 	}
 	return &Store{f: f, done: done}, nil
+}
+
+// terminateLastLine makes sure a crash-truncated last line doesn't swallow
+// the next entry.
+func terminateLastLine(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	last := make([]byte, 1)
+	if _, err = f.ReadAt(last, info.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	_, err = f.Write([]byte("\n"))
+	return err
 }
 
 // Done reports whether key was recorded.

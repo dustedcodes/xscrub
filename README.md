@@ -1,5 +1,7 @@
 # xscrub
 
+[![CI](https://github.com/dustedcodes/xscrub/actions/workflows/build.yml/badge.svg)](https://github.com/dustedcodes/xscrub/actions/workflows/build.yml)
+
 > **Scrub-a-dub-dub, all your X posts and likes down the tub.**
 
 `xscrub` is a small command-line tool that scrubs your X (formerly Twitter) history: your posts, replies, reposts and likes. It works from your X data archive, so it reaches everything you've ever posted, not just the last few thousand items the X timeline still shows.
@@ -24,6 +26,7 @@
 11. [Reference](#reference)
 12. [Troubleshooting](#troubleshooting)
 13. [Disclaimer](#disclaimer)
+14. [Development](#development)
 
 ---
 
@@ -423,6 +426,16 @@ Run `xscrub <command> -h` to see every flag.
 
 Web mode automates x.com's website on your behalf. This may break X's Terms of Service, and X can rate-limit or lock accounts that do it. API mode costs real money, billed by X. Deletion is permanent. This software is provided as-is, without warranty; use it at your own risk.
 
+## Development
+
+```bash
+./build.sh
+```
+
+This runs `go mod tidy`, then build, vet, tests with the race detector, the tests again in FIPS 140-only mode, the formatting check and `golangci-lint`. It needs [golangci-lint](https://golangci-lint.run/) v2. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and releases are cut automatically from them.
+
+See [AGENTS.md](AGENTS.md) for engineering standards and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
+
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)

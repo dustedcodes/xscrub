@@ -13,7 +13,7 @@ func TestStoreResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Record("post:1", "deleted"); err != nil {
+	if err = s.Record("post:1", "deleted"); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -30,7 +30,7 @@ func TestStoreResumes(t *testing.T) {
 	if !s.Done("post:1") || s.Done("post:2") {
 		t.Fatal("want post:1 done and truncated post:2 not done")
 	}
-	if err := s.Record("post:3", "gone"); err != nil {
+	if err = s.Record("post:3", "gone"); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -49,4 +49,25 @@ func TestReadMissingFile(t *testing.T) {
 	if err != nil || len(done) != 0 {
 		t.Errorf("got %v, %v; want empty, nil", done, err)
 	}
+}
+
+func FuzzRead(f *testing.F) {
+	f.Add([]byte(`{"key":"post:1","status":"removed","at":"2026-12-14T00:00:00Z"}` + "\n"))
+	f.Add([]byte(`{"key":"like:2"}` + "\n" + `{"key":"post:3","sta`))
+	f.Add([]byte("not json\n\n{}"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		path := filepath.Join(t.TempDir(), "state.jsonl")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done, err := Read(path)
+		if err != nil {
+			return // e.g. a line longer than the scanner allows: rejected, not a panic
+		}
+		for key := range done {
+			if key == "" {
+				t.Fatal("empty key recorded as done")
+			}
+		}
+	})
 }

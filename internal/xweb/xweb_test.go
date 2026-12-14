@@ -117,3 +117,49 @@ func TestClient(t *testing.T) {
 		t.Errorf("limited: err = %v, want rate limit", err)
 	}
 }
+
+func TestDiscoverRejectsForeignScriptHost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`<script src="https://evil.example/responsive-web/client-web/main.abc.js"></script>`))
+	}))
+	defer srv.Close()
+	if _, err := Discover(context.Background(), srv.Client(), srv.URL, Session{"a", "c"}, OpDeleteTweet); err == nil {
+		t.Fatal("expected error for a bundle on another host")
+	}
+}
+
+func FuzzParseBundle(f *testing.F) {
+	f.Add(fakeBundle)
+	f.Add(`queryId:"",operationName:"DeleteTweet"`)
+	f.Add(`"AAAAAAAAAAAAAAAAAAAAA"`)
+	f.Fuzz(func(t *testing.T, js string) {
+		cfg := ParseBundle(js)
+		for op, id := range cfg.QueryIDs {
+			if !knownOps[op] || id == "" {
+				t.Fatalf("unexpected query ID %q for %q", id, op)
+			}
+		}
+	})
+}
+
+func FuzzClassify(f *testing.F) {
+	ops := []string{OpDeleteTweet, OpFavoriteTweet, OpUnfavoriteTweet}
+	f.Add(uint8(0), 200, []byte(`{"data":{}}`))
+	f.Add(uint8(1), 200, []byte(`{"errors":[{"code":139,"message":"already favorited"}]}`))
+	f.Add(uint8(2), 200, []byte(`{"errors":[{"code":144}]}`))
+	f.Add(uint8(0), 429, []byte(``))
+	f.Add(uint8(1), 403, []byte(`<html>`))
+	f.Fuzz(func(t *testing.T, opIdx uint8, status int, body []byte) {
+		op := ops[int(opIdx)%len(ops)]
+		err := classify(op, status, http.Header{}, body)
+		if status >= 300 && err == nil {
+			t.Fatalf("HTTP %d classified as success", status)
+		}
+		if errors.Is(err, purge.ErrAlreadyLiked) && op != OpFavoriteTweet {
+			t.Fatalf("%s returned ErrAlreadyLiked", op)
+		}
+		if errors.Is(err, purge.ErrNotLiked) && op != OpUnfavoriteTweet {
+			t.Fatalf("%s returned ErrNotLiked", op)
+		}
+	})
+}

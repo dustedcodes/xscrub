@@ -3,10 +3,12 @@ package xweb
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/dustedcodes/xscrub/internal/httpx"
 )
 
 // Config is what the web client needs besides your session: the public
@@ -66,6 +68,10 @@ func Discover(ctx context.Context, httpc *http.Client, baseURL string, s Session
 	if m == nil {
 		return Config{}, fmt.Errorf("could not find x.com's main script in %s", baseURL)
 	}
+	if err = checkScriptHost(baseURL, m[1]); err != nil {
+		return Config{}, err
+	}
+	// The bundle is public: never send the session cookies with it.
 	js, err := get(ctx, httpc, m[1], Session{})
 	if err != nil {
 		return Config{}, err
@@ -77,22 +83,37 @@ func Discover(ctx context.Context, httpc *http.Client, baseURL string, s Session
 	return cfg, nil
 }
 
-func get(ctx context.Context, httpc *http.Client, url string, s Session) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func get(ctx context.Context, httpc *http.Client, target string, s Session) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", err
 	}
 	if s.AuthToken != "" {
 		req.Header.Set("Cookie", s.cookie())
 	}
-	resp, err := httpc.Do(req)
+	resp, err := httpx.Do(httpc, req, httpx.MaxBody)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+	if resp.Status != http.StatusOK {
+		return "", fmt.Errorf("GET %s: HTTP %d", target, resp.Status)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	return string(b), err
+	return string(resp.Body), nil
+}
+
+// checkScriptHost only allows the main bundle to come from x.com itself or
+// X's CDN, so a tampered page can't point discovery somewhere else.
+func checkScriptHost(baseURL, script string) error {
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(script)
+	if err != nil {
+		return fmt.Errorf("main script URL: %w", err)
+	}
+	if u.Host != base.Host && u.Host != "abs.twimg.com" {
+		return fmt.Errorf("main script is served from unexpected host %q", u.Host)
+	}
+	return nil
 }

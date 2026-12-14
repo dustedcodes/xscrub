@@ -1,12 +1,15 @@
 package purge
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/dustedcodes/xscrub/internal/out"
 )
 
 // Pricing describes the X API pay-per-use prices and rate limits that an
@@ -114,29 +117,31 @@ func (p Pricing) wait(n int) time.Duration {
 }
 
 // PrintCounts writes how many items of each kind there are.
-func PrintCounts(w io.Writer, items []Item, kinds []Kind) {
+func PrintCounts(w io.Writer, items []Item, kinds []Kind) error {
 	c := map[Kind]int{}
 	for _, it := range items {
 		c[it.Kind]++
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	o := out.New(tw)
 	for _, k := range kinds {
-		fmt.Fprintf(tw, "  %s\t%8s\n", plural(k), thousands(c[k]))
+		o.Printf("  %s\t%8s\n", plural(k), thousands(c[k]))
 	}
 	if len(kinds) > 1 {
-		fmt.Fprintf(tw, "  total\t%8s\n", thousands(len(items)))
+		o.Printf("  total\t%8s\n", thousands(len(items)))
 	}
-	tw.Flush()
+	return errors.Join(o.Err(), tw.Flush())
 }
 
 // PrintEstimates writes a cost and time table for the given estimates.
-func PrintEstimates(w io.Writer, estimates ...Estimate) {
+func PrintEstimates(w io.Writer, estimates ...Estimate) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 3, ' ', 0)
-	fmt.Fprintln(tw, "  mode\tcost\ttime (approx.)\tbased on")
+	o := out.New(tw)
+	o.Println("  mode\tcost\ttime (approx.)\tbased on")
 	for _, e := range estimates {
-		fmt.Fprintf(tw, "  %s\t$%s\t%s\t%s\n", e.Mode, Money(e.CostUSD), Human(e.Duration), e.Note)
+		o.Printf("  %s\t$%s\t%s\t%s\n", e.Mode, Money(e.CostUSD), Human(e.Duration), e.Note)
 	}
-	tw.Flush()
+	return errors.Join(o.Err(), tw.Flush())
 }
 
 // Human formats a duration as "3h 05m", "12m" or "<1m".

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dustedcodes/xscrub/internal/out"
 	"github.com/dustedcodes/xscrub/internal/purge"
 	"github.com/dustedcodes/xscrub/internal/xapi"
 )
@@ -41,18 +42,20 @@ func TestAPIClientPrefersOAuth2Token(t *testing.T) {
 		t.Setenv(k, "")
 	}
 
-	var out bytes.Buffer
-	if _, err := newAPIClient(purge.DefaultPricing, &out); err == nil || !strings.Contains(err.Error(), "xscrub login") {
+	var buf bytes.Buffer
+	if _, err := newAPIClient(purge.DefaultPricing, out.New(&buf)); err == nil || !strings.Contains(err.Error(), "xscrub login") {
 		t.Errorf("without credentials: err = %v, want a hint to run xscrub login", err)
 	}
 
-	saveToken(path, &xapi.Token{ClientID: "cid", AccessToken: "a"})
-	c, err := newAPIClient(purge.DefaultPricing, &out)
+	if err := saveToken(path, &xapi.Token{ClientID: "cid", AccessToken: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := newAPIClient(purge.DefaultPricing, out.New(&buf))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := c.Auth.(*xapi.OAuth2); !ok || !strings.Contains(out.String(), "OAuth 2.0") {
-		t.Errorf("auth = %T, output %q; want OAuth 2.0", c.Auth, out.String())
+	if _, ok := c.Auth.(*xapi.OAuth2); !ok || !strings.Contains(buf.String(), "OAuth 2.0") {
+		t.Errorf("auth = %T, output %q; want OAuth 2.0", c.Auth, buf.String())
 	}
 }
 

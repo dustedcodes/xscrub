@@ -1,11 +1,15 @@
 package purge
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dustedcodes/xscrub/internal/archive"
@@ -143,7 +147,7 @@ func TestUnliker(t *testing.T) {
 	for _, c := range cases {
 		f := &fakeLikes{liked: map[string]bool{"liked": true}, missing: map[string]bool{"deleted": true}}
 		err := Unliker(f, c.mode, 0)(context.Background(), Item{Kind: KindLike, ID: c.id})
-		if !errors.Is(err, c.wantErr) && err != c.wantErr {
+		if (c.wantErr == nil && err != nil) || (c.wantErr != nil && !errors.Is(err, c.wantErr)) {
 			t.Errorf("%s/%s: err = %v, want %v", c.mode, c.id, err, c.wantErr)
 		}
 		if len(f.calls) != c.wantCalls {
@@ -155,20 +159,41 @@ func TestUnliker(t *testing.T) {
 	}
 }
 
+func TestUnlikerPausesBetweenLikeAndUnlike(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeLikes{liked: map[string]bool{}}
+		start := time.Now()
+		if err := Unliker(f, RelikeAlways, 3*time.Second)(t.Context(), Item{Kind: KindLike, ID: "stale"}); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 3*time.Second {
+			t.Errorf("elapsed = %s, want 3s", elapsed)
+		}
+	})
+}
+
 func TestUnlikerSurvivesRateLimitBetweenLikeAndUnlike(t *testing.T) {
-	f := &fakeLikes{liked: map[string]bool{}, limitOn: "unlike stale"}
-	r := &Runner{
-		Action: Unliker(f, RelikeAlways, 0),
-		State:  memState{},
-		Out:    io.Discard,
-		Sleep:  func(context.Context, time.Duration) error { return nil },
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeLikes{liked: map[string]bool{}, limitOn: "unlike stale"}
+		r := &Runner{Action: Unliker(f, RelikeAlways, 0), State: memState{}, Out: io.Discard}
+		res, err := r.Run(t.Context(), []Item{{Kind: KindLike, ID: "stale"}})
+		if err != nil || res.Removed != 1 {
+			t.Fatalf("res = %+v, err = %v; want 1 removed", res, err)
+		}
+		if f.liked["stale"] {
+			t.Errorf("post left liked after retry; calls = %v", f.calls)
+		}
+	})
+}
+
+func TestParseRelike(t *testing.T) {
+	for _, s := range []string{"auto", "always", "never"} {
+		if r, err := ParseRelike(s); err != nil || string(r) != s {
+			t.Errorf("ParseRelike(%q) = %q, %v", s, r, err)
+		}
 	}
-	res, err := r.Run(context.Background(), []Item{{Kind: KindLike, ID: "stale"}})
-	if err != nil || res.Removed != 1 {
-		t.Fatalf("res = %+v, err = %v; want 1 removed", res, err)
-	}
-	if f.liked["stale"] {
-		t.Errorf("post left liked after retry; calls = %v", f.calls)
+	if _, err := ParseRelike("sometimes"); err == nil {
+		t.Error("expected error for unknown mode")
 	}
 }
 
@@ -177,52 +202,61 @@ type memState map[string]string
 func (m memState) Record(key, status string) error { m[key] = status; return nil }
 
 func TestRunner(t *testing.T) {
-	now := time.Unix(1_000_000, 0)
-	var slept []time.Duration
-	errs := map[string][]error{
-		"2": {&RateLimitError{Reset: now.Add(time.Minute)}},
-		"3": {ErrGone},
-		"4": {errors.New("boom")},
-	}
-	st := memState{}
-	r := &Runner{
-		Action: func(_ context.Context, it Item) error {
-			e := errs[it.ID]
-			if len(e) == 0 {
-				return nil
-			}
-			errs[it.ID] = e[1:]
-			return e[0]
-		},
-		State: st,
-		Out:   io.Discard,
-		Now:   func() time.Time { return now },
-		Sleep: func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil },
-	}
-	in := []Item{{Kind: KindPost, ID: "1"}, {Kind: KindPost, ID: "2"}, {Kind: KindPost, ID: "3"}, {Kind: KindPost, ID: "4"}}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		errs := map[string][]error{
+			"2": {&RateLimitError{Reset: start.Add(time.Minute)}},
+			"3": {ErrGone},
+			"4": {errors.New("boom")},
+		}
+		st := memState{}
+		var progress bytes.Buffer
+		r := &Runner{
+			Action: func(_ context.Context, it Item) error {
+				e := errs[it.ID]
+				if len(e) == 0 {
+					return nil
+				}
+				errs[it.ID] = e[1:]
+				return e[0]
+			},
+			State: st,
+			Delay: time.Second,
+			Out:   &progress,
+			Spent: func() float64 { return 0.02 },
+		}
+		in := []Item{{Kind: KindPost, ID: "1"}, {Kind: KindPost, ID: "2"}, {Kind: KindPost, ID: "3"}, {Kind: KindPost, ID: "4"}}
 
-	res, err := r.Run(context.Background(), in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Removed != 2 || res.Gone != 1 || res.Failed != 1 {
-		t.Errorf("result = %+v, want 2 removed, 1 gone, 1 failed", res)
-	}
-	if len(slept) != 1 || slept[0] != time.Minute+2*time.Second {
-		t.Errorf("slept = %v, want one wait of 1m2s", slept)
-	}
-	if st["post:3"] != "gone" || st["post:1"] != "removed" {
-		t.Errorf("state = %v", st)
-	}
-	if _, ok := st["post:4"]; ok {
-		t.Error("failed item must not be recorded, so a rerun retries it")
-	}
+		res, err := r.Run(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Removed != 2 || res.Gone != 1 || res.Failed != 1 {
+			t.Errorf("result = %+v, want 2 removed, 1 gone, 1 failed", res)
+		}
+		// Item 1, 1s pause, item 2 is rate limited until start+1m and resumes
+		// 2s after that, then 1s pauses before items 3 and 4.
+		if elapsed, want := time.Since(start), time.Minute+2*time.Second+2*time.Second; elapsed != want {
+			t.Errorf("elapsed = %s, want %s", elapsed, want)
+		}
+		if st["post:3"] != "gone" || st["post:1"] != "removed" {
+			t.Errorf("state = %v", st)
+		}
+		if _, ok := st["post:4"]; ok {
+			t.Error("failed item must not be recorded, so a rerun retries it")
+		}
+		for _, want := range []string{"[4/4] removed 2", "rate limited", "failed post 4: boom", "spent ≈ $0.02"} {
+			if !strings.Contains(progress.String(), want) {
+				t.Errorf("progress output missing %q:\n%s", want, progress.String())
+			}
+		}
+	})
 }
 
 func TestRunnerStopsOnFatal(t *testing.T) {
 	calls := 0
 	r := &Runner{
-		Action: func(context.Context, Item) error { calls++; return ErrFatal },
+		Action: func(context.Context, Item) error { calls++; return fmt.Errorf("%w: bad credentials", ErrFatal) },
 		State:  memState{},
 		Out:    io.Discard,
 	}
@@ -230,4 +264,75 @@ func TestRunnerStopsOnFatal(t *testing.T) {
 	if !errors.Is(err, ErrFatal) || calls != 1 {
 		t.Errorf("err = %v after %d calls, want fatal after 1", err, calls)
 	}
+}
+
+func TestRunnerStopsAfterConsecutiveFailures(t *testing.T) {
+	calls := 0
+	r := &Runner{
+		Action:                 func(context.Context, Item) error { calls++; return errors.New("boom") },
+		State:                  memState{},
+		Out:                    io.Discard,
+		MaxConsecutiveFailures: 3,
+	}
+	res, err := r.Run(context.Background(), make([]Item, 10))
+	if err == nil || calls != 3 || res.Failed != 3 {
+		t.Errorf("err = %v, calls = %d, res = %+v; want stop after 3", err, calls, res)
+	}
+}
+
+func TestRunnerCancelDuringRateLimitWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		r := &Runner{
+			Action: func(context.Context, Item) error {
+				return &RateLimitError{Reset: time.Now().Add(15 * time.Minute)}
+			},
+			State: memState{},
+			Out:   io.Discard,
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.Run(ctx, []Item{{ID: "1"}})
+			done <- err
+		}()
+		time.Sleep(time.Minute)
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+type brokenWriter struct{}
+
+var errBroken = errors.New("broken pipe")
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errBroken }
+
+func TestRunnerStopsWhenProgressCannotBeWritten(t *testing.T) {
+	calls := 0
+	r := &Runner{
+		Action: func(context.Context, Item) error { calls++; return nil },
+		State:  memState{},
+		Out:    brokenWriter{},
+	}
+	_, err := r.Run(context.Background(), []Item{{ID: "1"}, {ID: "2"}})
+	if !errors.Is(err, errBroken) || calls != 1 {
+		t.Errorf("err = %v after %d calls, want broken pipe after 1", err, calls)
+	}
+}
+
+func FuzzParseKinds(f *testing.F) {
+	for _, s := range []string{"all", "posts,replies", " Reposts , tweets", "likes", "", ",,"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		kinds, err := ParseKinds(s)
+		if err != nil {
+			return
+		}
+		if len(kinds) == 0 || kinds[KindLike] {
+			t.Fatalf("ParseKinds(%q) = %v", s, kinds)
+		}
+	})
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dustedcodes/xscrub/internal/archive"
+	"github.com/dustedcodes/xscrub/internal/out"
 	"github.com/dustedcodes/xscrub/internal/purge"
 	"github.com/dustedcodes/xscrub/internal/state"
 	"github.com/dustedcodes/xscrub/internal/xweb"
@@ -89,8 +90,9 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 	posts := purge.Select(purge.Posts(a), kinds, isDone(done), 0)
 	likes := purge.Select(purge.Likes(a), nil, isDone(done), 0)
 
+	p := out.New(stdout)
 	if len(done) > 0 {
-		fmt.Fprintf(stdout, "Skipping %d items already removed (from %s).\n\n", len(done), o.statePath)
+		p.Printf("Skipping %d items already removed (from %s).\n\n", len(done), o.statePath)
 	}
 
 	pick := func(api, web purge.Estimate) []purge.Estimate {
@@ -103,22 +105,30 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 		return []purge.Estimate{api, web}
 	}
 
-	fmt.Fprintln(stdout, "Posts (xscrub purge):")
-	purge.PrintCounts(stdout, posts, purge.PostKinds)
-	fmt.Fprintln(stdout)
-	purge.PrintEstimates(stdout, pick(
+	p.Println("Posts (xscrub purge):")
+	if err = purge.PrintCounts(p, posts, purge.PostKinds); err != nil {
+		return err
+	}
+	p.Println()
+	if err = purge.PrintEstimates(p, pick(
 		purge.EstimatePostsAPI(len(posts), o.pricing),
-		purge.EstimatePostsWeb(len(posts), o.delay))...)
+		purge.EstimatePostsWeb(len(posts), o.delay))...); err != nil {
+		return err
+	}
 
-	fmt.Fprintf(stdout, "\nLikes (xscrub unlike -relike %s):\n", relike)
-	purge.PrintCounts(stdout, likes, []purge.Kind{purge.KindLike})
-	fmt.Fprintln(stdout)
-	purge.PrintEstimates(stdout, pick(
+	p.Printf("\nLikes (xscrub unlike -relike %s):\n", relike)
+	if err = purge.PrintCounts(p, likes, []purge.Kind{purge.KindLike}); err != nil {
+		return err
+	}
+	p.Println()
+	if err = purge.PrintEstimates(p, pick(
 		purge.EstimateLikesAPI(len(likes), relike, o.pricing),
-		purge.EstimateLikesWeb(len(likes), relike, o.delay))...)
+		purge.EstimateLikesWeb(len(likes), relike, o.delay))...); err != nil {
+		return err
+	}
 
-	fmt.Fprintln(stdout, "\nAPI prices are X's pay-per-use list prices; check docs.x.com before you run.")
-	return nil
+	p.Println("\nAPI prices are X's pay-per-use list prices; check docs.x.com before you run.")
+	return p.Err()
 }
 
 // runFlags are the flags of the commands that remove things.
@@ -179,7 +189,7 @@ func cmdPurge(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		kinds:  purge.PostKinds,
 		est:    est,
 		webOps: []string{xweb.OpDeleteTweet},
-		action: func(c client) func(context.Context, purge.Item) error {
+		action: func(c client) purge.Action {
 			return func(ctx context.Context, it purge.Item) error { return c.DeletePost(ctx, it.ID) }
 		},
 	}, stdin, stdout, stderr)
@@ -237,7 +247,7 @@ func cmdUnlike(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		est:    est,
 		notes:  notes,
 		webOps: webOps,
-		action: func(c client) func(context.Context, purge.Item) error {
+		action: func(c client) purge.Action {
 			pause := o.delay
 			if r.mode == "api" {
 				pause = 0
@@ -263,67 +273,120 @@ type job struct {
 	est    purge.Estimate
 	notes  []string
 	webOps []string // GraphQL operations needed in web mode
-	action func(client) func(context.Context, purge.Item) error
+	action func(client) purge.Action
 }
 
 func execute(j job, stdin io.Reader, stdout, stderr io.Writer) error {
+	p := out.New(stdout)
 	if len(j.items) == 0 {
-		fmt.Fprintln(stdout, "Nothing left to "+j.verb+".")
-		return nil
+		p.Println("Nothing left to " + j.verb + ".")
+		return p.Err()
 	}
-	purge.PrintCounts(stdout, j.items, j.kinds)
-	fmt.Fprintln(stdout)
-	purge.PrintEstimates(stdout, j.est)
-	fmt.Fprintln(stdout)
-	for _, n := range j.notes {
-		fmt.Fprintln(stdout, n)
+	if err := printPlan(p, j); err != nil {
+		return err
 	}
-	if len(j.notes) > 0 {
-		fmt.Fprintln(stdout)
-	}
-
 	if j.run.dryRun {
 		for _, it := range j.items {
-			fmt.Fprintf(stdout, "%-6s  %-20s  %s\n", it.Kind, it.ID, preview(it.Text))
+			p.Printf("%-6s  %-20s  %s\n", it.Kind, it.ID, preview(it.Text))
 		}
-		return nil
+		return p.Err()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// Check credentials before asking for confirmation.
-	var (
-		c     client
-		spent func() float64
-	)
-	if j.run.mode == "api" {
-		ac, err := newAPIClient(j.opts.pricing, stdout)
-		if err != nil {
-			return err
-		}
-		c, spent = ac, ac.Spent
-	} else {
-		wc, err := newWebClient(ctx, j.webOps)
-		if err != nil {
-			return err
-		}
-		c = wc
-	}
-
-	if !j.run.yes {
-		fmt.Fprintf(stdout, "This permanently changes %d items on X. Type %q to continue: ", len(j.items), j.verb)
-		answer, _ := bufio.NewReader(stdin).ReadString('\n')
-		if strings.TrimSpace(answer) != j.verb {
-			return errors.New("aborted")
-		}
-	}
-
-	store, err := state.Open(j.opts.statePath)
+	c, spent, err := connect(ctx, j, p)
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+	if !j.run.yes {
+		if err = confirm(p, stdin, j); err != nil {
+			return err
+		}
+	}
+
+	res, runErr := runJob(ctx, j, c, spent, stderr)
+
+	p.Printf("Removed %d, already gone %d, failed %d.", res.Removed, res.Gone, res.Failed)
+	if spent != nil {
+		p.Printf(" API spend ≈ $%s.", purge.Money(spent()))
+	}
+	p.Println()
+	switch {
+	case errors.Is(runErr, context.Canceled):
+		p.Printf("Interrupted. Progress is saved in %s; run the same command to resume.\n", j.opts.statePath)
+		return p.Err()
+	case runErr != nil:
+		return runErr
+	case res.Failed > 0:
+		p.Println("Run the same command again to retry the failed items.")
+	}
+	return p.Err()
+}
+
+// printPlan shows what is about to happen and what it costs.
+func printPlan(p *out.Writer, j job) error {
+	if err := purge.PrintCounts(p, j.items, j.kinds); err != nil {
+		return err
+	}
+	p.Println()
+	if err := purge.PrintEstimates(p, j.est); err != nil {
+		return err
+	}
+	p.Println()
+	for _, n := range j.notes {
+		p.Println(n)
+	}
+	if len(j.notes) > 0 {
+		p.Println()
+	}
+	return p.Err()
+}
+
+// connect builds the client for the chosen mode.
+func connect(ctx context.Context, j job, p *out.Writer) (client, func() float64, error) {
+	if j.run.mode == "api" {
+		ac, err := newAPIClient(j.opts.pricing, p)
+		if err != nil {
+			return nil, nil, err
+		}
+		return ac, ac.Spent, nil
+	}
+	wc, err := newWebClient(ctx, j.webOps)
+	if err != nil {
+		return nil, nil, err
+	}
+	return wc, nil, nil
+}
+
+// confirm asks the user to type the command's verb before anything changes.
+func confirm(p *out.Writer, stdin io.Reader, j job) error {
+	p.Printf("This permanently changes %d items on X. Type %q to continue: ", len(j.items), j.verb)
+	if err := p.Err(); err != nil {
+		return err
+	}
+	answer, err := bufio.NewReader(stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("reading confirmation: %w", err)
+	}
+	if strings.TrimSpace(answer) != j.verb {
+		return errors.New("aborted")
+	}
+	return nil
+}
+
+// runJob runs the purge and makes sure the progress file is closed.
+func runJob(ctx context.Context, j job, c client, spent func() float64, progress io.Writer) (res purge.Result, err error) {
+	store, err := state.Open(j.opts.statePath)
+	if err != nil {
+		return res, err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			err = errors.Join(err, fmt.Errorf("closing progress file: %w", cerr))
+		}
+	}()
 
 	delay := j.opts.delay
 	if j.run.mode == "api" {
@@ -333,28 +396,11 @@ func execute(j job, stdin io.Reader, stdout, stderr io.Writer) error {
 		Action:                 j.action(c),
 		State:                  store,
 		Delay:                  delay,
-		Out:                    stderr,
+		Out:                    progress,
 		Spent:                  spent,
 		MaxConsecutiveFailures: 10,
 	}
-	res, runErr := runner.Run(ctx, j.items)
-
-	fmt.Fprintf(stdout, "Removed %d, already gone %d, failed %d.", res.Removed, res.Gone, res.Failed)
-	if spent != nil {
-		fmt.Fprintf(stdout, " API spend ≈ $%s.", purge.Money(spent()))
-	}
-	fmt.Fprintln(stdout)
-	if runErr != nil {
-		if errors.Is(runErr, context.Canceled) {
-			fmt.Fprintf(stdout, "Interrupted. Progress is saved in %s; run the same command to resume.\n", j.opts.statePath)
-			return nil
-		}
-		return runErr
-	}
-	if res.Failed > 0 {
-		fmt.Fprintln(stdout, "Run the same command again to retry the failed items.")
-	}
-	return nil
+	return runner.Run(ctx, j.items)
 }
 
 // Environment overrides for when x.com changes and discovery breaks.

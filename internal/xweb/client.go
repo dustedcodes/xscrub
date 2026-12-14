@@ -9,11 +9,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/dustedcodes/xscrub/internal/httpx"
 	"github.com/dustedcodes/xscrub/internal/purge"
 )
 
@@ -41,7 +41,6 @@ type Client struct {
 	BaseURL string
 	Session Session
 	Config  Config
-	Now     func() time.Time
 }
 
 // New returns a client for x.com.
@@ -51,7 +50,6 @@ func New(s Session, cfg Config) *Client {
 		BaseURL: DefaultBaseURL,
 		Session: s,
 		Config:  cfg,
-		Now:     time.Now,
 	}
 }
 
@@ -91,46 +89,37 @@ func (c *Client) mutate(ctx context.Context, op string, vars map[string]any) err
 	req.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
 	req.Header.Set("X-Twitter-Active-User", "yes")
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := httpx.Do(c.HTTP, req, 1<<20)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	return c.check(op, resp.StatusCode, resp.Header, body)
+	return classify(op, resp.Status, resp.Header, resp.Body)
 }
 
-func (c *Client) check(op string, status int, h http.Header, body []byte) error {
+// classify turns an x.com GraphQL response into nil or one of the purge
+// errors. It must never panic, whatever x.com sends back.
+func classify(op string, status int, h http.Header, body []byte) error {
 	switch {
 	case status == http.StatusTooManyRequests:
-		return &purge.RateLimitError{Reset: purge.ResetFromHeader(h, c.Now(), 15*time.Minute)}
+		return &purge.RateLimitError{Reset: httpx.ResetTime(h, time.Now(), 15*time.Minute)}
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return fmt.Errorf("%w: x.com rejected the session (HTTP %d); copy fresh auth_token and ct0 cookies from your browser: %s",
-			purge.ErrFatal, status, purge.Snippet(body))
+			purge.ErrFatal, status, httpx.Snippet(body))
 	case status == http.StatusNotFound:
 		return fmt.Errorf("%w: %s endpoint not found (HTTP 404); its query ID is probably outdated", purge.ErrFatal, op)
 	case status >= 300:
-		return fmt.Errorf("x.com: HTTP %d: %s", status, purge.Snippet(body))
+		return fmt.Errorf("x.com: HTTP %d: %s", status, httpx.Snippet(body))
 	}
 
-	var r struct {
-		Errors []struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if json.Unmarshal(body, &r) != nil || len(r.Errors) == 0 {
+	e, ok := firstGraphQLError(body)
+	if !ok {
 		return nil
 	}
-	e := r.Errors[0]
 	msg := strings.ToLower(e.Message)
 	notFound := e.Code == 144 || strings.Contains(msg, "not found") || strings.Contains(msg, "no status")
 
 	if e.Code == 88 {
-		return &purge.RateLimitError{Reset: purge.ResetFromHeader(h, c.Now(), 15*time.Minute)}
+		return &purge.RateLimitError{Reset: httpx.ResetTime(h, time.Now(), 15*time.Minute)}
 	}
 	switch op {
 	case OpDeleteTweet:
@@ -152,4 +141,21 @@ func (c *Client) check(op string, status int, h http.Header, body []byte) error 
 		}
 	}
 	return fmt.Errorf("x.com %s: %s (code %d)", op, e.Message, e.Code)
+}
+
+type graphQLError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+// firstGraphQLError returns the first entry of a GraphQL "errors" array, if
+// the body has one. A 2xx body without errors means success.
+func firstGraphQLError(body []byte) (graphQLError, bool) {
+	var r struct {
+		Errors []graphQLError `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil || len(r.Errors) == 0 {
+		return graphQLError{}, false
+	}
+	return r.Errors[0], true
 }

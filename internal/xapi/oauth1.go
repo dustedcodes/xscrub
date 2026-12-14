@@ -2,18 +2,25 @@ package xapi
 
 import (
 	"context"
+	"crypto/fips140"
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // G505: OAuth 1.0a only defines HMAC-SHA1 signatures, so X accepts nothing else.
 	"encoding/base64"
-	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dustedcodes/xscrub/internal/purge"
 )
+
+// errOAuth1FIPS explains why OAuth 1.0a can't be used in FIPS 140-only mode.
+var errOAuth1FIPS = errors.New(`OAuth 1.0a needs HMAC-SHA1, which FIPS 140-only mode forbids; use "xscrub login" (OAuth 2.0) instead`)
 
 // Credentials are the OAuth 1.0a user-context keys from the X developer
 // portal: the app's API key and secret, plus the access token and secret
@@ -27,13 +34,17 @@ type Credentials struct {
 
 // Authorize signs the request with OAuth 1.0a.
 func (c Credentials) Authorize(_ context.Context, req *http.Request) error {
-	req.Header.Set("Authorization", c.authHeader(req.Method, req.URL, newNonce(), time.Now().Unix()))
+	h, err := c.authHeader(req.Method, req.URL, rand.Text(), time.Now().Unix())
+	if err != nil {
+		return fmt.Errorf("%w: %w", purge.ErrFatal, err)
+	}
+	req.Header.Set("Authorization", h)
 	return nil
 }
 
 // authHeader builds the OAuth 1.0a Authorization header for a request
 // without a form body.
-func (c Credentials) authHeader(method string, u *url.URL, nonce string, timestamp int64) string {
+func (c Credentials) authHeader(method string, u *url.URL, nonce string, timestamp int64) (string, error) {
 	oauth := map[string]string{
 		"oauth_consumer_key":     c.ConsumerKey,
 		"oauth_nonce":            nonce,
@@ -49,7 +60,11 @@ func (c Credentials) authHeader(method string, u *url.URL, nonce string, timesta
 	for k, v := range oauth {
 		params.Set(k, v)
 	}
-	oauth["oauth_signature"] = sign(signatureBase(method, u, params), c.ConsumerSecret, c.AccessSecret)
+	sig, err := sign(signatureBase(method, u, params), c.ConsumerSecret, c.AccessSecret)
+	if err != nil {
+		return "", err
+	}
+	oauth["oauth_signature"] = sig
 
 	keys := make([]string, 0, len(oauth))
 	for k := range oauth {
@@ -60,7 +75,7 @@ func (c Credentials) authHeader(method string, u *url.URL, nonce string, timesta
 	for i, k := range keys {
 		parts[i] = escape(k) + `="` + escape(oauth[k]) + `"`
 	}
-	return "OAuth " + strings.Join(parts, ", ")
+	return "OAuth " + strings.Join(parts, ", "), nil
 }
 
 func signatureBase(method string, u *url.URL, params url.Values) string {
@@ -85,19 +100,18 @@ func signatureBase(method string, u *url.URL, params url.Values) string {
 	return strings.ToUpper(method) + "&" + escape(base) + "&" + escape(strings.Join(encoded, "&"))
 }
 
-func sign(base, consumerSecret, tokenSecret string) string {
+// sign computes the HMAC-SHA1 signature. In FIPS 140-only mode it returns an
+// error instead of letting crypto/hmac panic.
+func sign(base, consumerSecret, tokenSecret string) (string, error) {
+	if fips140.Enforced() {
+		return "", errOAuth1FIPS
+	}
 	mac := hmac.New(sha1.New, []byte(escape(consumerSecret)+"&"+escape(tokenSecret)))
 	mac.Write([]byte(base))
-	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 // escape is RFC 3986 percent-encoding, as OAuth 1.0a requires.
 func escape(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
-}
-
-func newNonce() string {
-	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
 }
