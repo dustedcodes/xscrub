@@ -1,0 +1,54 @@
+package archive
+
+import (
+	"testing"
+	"testing/fstest"
+)
+
+func TestLoad(t *testing.T) {
+	fsys := fstest.MapFS{
+		"data/tweets.js": {Data: []byte(`window.YTD.tweets.part0 = [
+  {"tweet": {"id_str": "100", "full_text": "hello world"}},
+  {"tweet": {"id_str": "300", "full_text": "a reply", "in_reply_to_status_id_str": "42"}}
+]`)},
+		"data/tweets-part1.js": {Data: []byte(`window.YTD.tweets.part1 = [
+  {"tweet": {"id_str": "2000", "full_text": "RT @someone: their post"}},
+  {"tweet": {"id_str": "100", "full_text": "duplicate"}}
+]`)},
+		"data/like.js": {Data: []byte(`window.YTD.like.part0 = [
+  {"like": {"tweetId": "7", "fullText": "liked"}},
+  {"like": {"tweetId": "9"}}
+]`)},
+		"data/tweet-headers.js": {Data: []byte(`not parsed`)},
+	}
+
+	a, err := Load(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(a.Tweets); got != 3 {
+		t.Fatalf("tweets = %d, want 3", got)
+	}
+	if a.Tweets[0].ID != "2000" || !a.Tweets[0].IsRepost() {
+		t.Errorf("first tweet = %+v, want newest repost 2000", a.Tweets[0])
+	}
+	if a.Tweets[1].ID != "300" || !a.Tweets[1].IsReply() {
+		t.Errorf("second tweet = %+v, want reply 300", a.Tweets[1])
+	}
+	if a.Tweets[2].IsReply() || a.Tweets[2].IsRepost() {
+		t.Errorf("third tweet = %+v, want plain post", a.Tweets[2])
+	}
+	if got := len(a.Likes); got != 2 || a.Likes[0].TweetID != "9" {
+		t.Errorf("likes = %+v, want 2 newest first", a.Likes)
+	}
+}
+
+func TestLoadRejectsNonArchive(t *testing.T) {
+	if _, err := Load(fstest.MapFS{"readme.txt": {}}); err == nil {
+		t.Fatal("expected error for folder without data/")
+	}
+	if _, err := Load(fstest.MapFS{"data/other.js": {}}); err == nil {
+		t.Fatal("expected error for data/ without tweets or likes")
+	}
+}

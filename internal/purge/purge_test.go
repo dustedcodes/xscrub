@@ -1,0 +1,233 @@
+package purge
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/dustedcodes/xscrub/internal/archive"
+)
+
+func TestEstimatePostsAPI(t *testing.T) {
+	e := EstimatePostsAPI(1000, DefaultPricing)
+	if e.Requests != 1000 || math.Abs(e.CostUSD-10) > 1e-9 {
+		t.Errorf("got %d requests, $%.2f; want 1000 requests, $10.00", e.Requests, e.CostUSD)
+	}
+	// 1000 deletes at 50 per window: the first 50 run at once, then 19 waits.
+	if want := 19 * 15 * time.Minute; e.Duration != want {
+		t.Errorf("duration = %s, want %s", e.Duration, want)
+	}
+}
+
+func TestEstimateLikesAPI(t *testing.T) {
+	auto := EstimateLikesAPI(100, RelikeAuto, DefaultPricing)
+	if auto.Requests != 101 || math.Abs(auto.CostUSD-1.01) > 1e-9 {
+		t.Errorf("auto: got %d requests, $%.4f; want 101, $1.01", auto.Requests, auto.CostUSD)
+	}
+	always := EstimateLikesAPI(100, RelikeAlways, DefaultPricing)
+	// 100 unlikes at $0.01 + 100 likes at $0.015 + 1 user lookup.
+	if always.Requests != 201 || math.Abs(always.CostUSD-2.51) > 1e-9 {
+		t.Errorf("always: got %d requests, $%.4f; want 201, $2.51", always.Requests, always.CostUSD)
+	}
+	if none := EstimateLikesAPI(0, RelikeAlways, DefaultPricing); none.CostUSD != 0 || none.Requests != 0 {
+		t.Errorf("no likes should cost nothing, got %+v", none)
+	}
+}
+
+func TestEstimateWeb(t *testing.T) {
+	if e := EstimatePostsWeb(90, 2*time.Second); e.CostUSD != 0 || e.Duration != 3*time.Minute {
+		t.Errorf("posts: got $%.2f %s, want $0 3m", e.CostUSD, e.Duration)
+	}
+	if e := EstimateLikesWeb(90, RelikeAlways, 2*time.Second); e.Requests != 180 || e.Duration != 6*time.Minute {
+		t.Errorf("likes always: got %d requests %s, want 180 6m", e.Requests, e.Duration)
+	}
+}
+
+func TestMoney(t *testing.T) {
+	for in, want := range map[float64]string{0: "0.00", 10.000000000000002: "10.00", 1234.5: "1,234.50"} {
+		if got := Money(in); got != want {
+			t.Errorf("Money(%v) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPostsLikesAndSelect(t *testing.T) {
+	a := &archive.Archive{
+		Tweets: []archive.Tweet{
+			{ID: "1", Text: "RT @x: hi"},
+			{ID: "2", Text: "reply", InReplyTo: "9"},
+			{ID: "3", Text: "post"},
+		},
+		Likes: []archive.Like{{TweetID: "4"}},
+	}
+	posts := Posts(a)
+	for i, k := range PostKinds {
+		if posts[i].Kind != k {
+			t.Fatalf("post %d kind = %s, want %s", i, posts[i].Kind, k)
+		}
+	}
+	if likes := Likes(a); len(likes) != 1 || likes[0].Key() != "like:4" {
+		t.Errorf("Likes = %+v", likes)
+	}
+
+	kinds, err := ParseKinds("posts, reposts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := func(key string) bool { return key == "post:3" }
+	if got := Select(posts, kinds, done, 0); len(got) != 1 || got[0].Key() != "repost:1" {
+		t.Errorf("Select = %+v, want only repost:1", got)
+	}
+
+	for _, bad := range []string{"likes", "bookmarks", ""} {
+		if _, err := ParseKinds(bad); err == nil {
+			t.Errorf("ParseKinds(%q): expected error", bad)
+		}
+	}
+}
+
+// fakeLikes simulates X: liked holds the posts X currently considers liked;
+// stale posts are in the archive but X says they aren't liked; missing posts
+// were deleted.
+type fakeLikes struct {
+	liked   map[string]bool
+	missing map[string]bool
+	calls   []string
+	limitOn string // return one rate limit on this call
+}
+
+func (f *fakeLikes) Like(_ context.Context, id string) error {
+	f.calls = append(f.calls, "like "+id)
+	if f.missing[id] {
+		return ErrGone
+	}
+	if f.liked[id] {
+		return ErrAlreadyLiked
+	}
+	f.liked[id] = true
+	return nil
+}
+
+func (f *fakeLikes) Unlike(_ context.Context, id string) error {
+	f.calls = append(f.calls, "unlike "+id)
+	if f.limitOn == "unlike "+id {
+		f.limitOn = ""
+		return &RateLimitError{}
+	}
+	if !f.liked[id] {
+		return ErrNotLiked
+	}
+	delete(f.liked, id)
+	return nil
+}
+
+func TestUnliker(t *testing.T) {
+	cases := []struct {
+		mode      Relike
+		id        string
+		wantErr   error
+		wantCalls int
+	}{
+		{RelikeNever, "liked", nil, 1},
+		{RelikeNever, "stale", ErrGone, 1},
+		{RelikeAuto, "liked", nil, 1},
+		{RelikeAuto, "stale", nil, 3}, // unlike, like, unlike
+		{RelikeAuto, "deleted", ErrGone, 2},
+		{RelikeAlways, "liked", nil, 2}, // like (already liked), unlike
+		{RelikeAlways, "stale", nil, 2},
+		{RelikeAlways, "deleted", ErrGone, 1},
+	}
+	for _, c := range cases {
+		f := &fakeLikes{liked: map[string]bool{"liked": true}, missing: map[string]bool{"deleted": true}}
+		err := Unliker(f, c.mode, 0)(context.Background(), Item{Kind: KindLike, ID: c.id})
+		if !errors.Is(err, c.wantErr) && err != c.wantErr {
+			t.Errorf("%s/%s: err = %v, want %v", c.mode, c.id, err, c.wantErr)
+		}
+		if len(f.calls) != c.wantCalls {
+			t.Errorf("%s/%s: calls = %v, want %d", c.mode, c.id, f.calls, c.wantCalls)
+		}
+		if f.liked[c.id] {
+			t.Errorf("%s/%s: post is still liked", c.mode, c.id)
+		}
+	}
+}
+
+func TestUnlikerSurvivesRateLimitBetweenLikeAndUnlike(t *testing.T) {
+	f := &fakeLikes{liked: map[string]bool{}, limitOn: "unlike stale"}
+	r := &Runner{
+		Action: Unliker(f, RelikeAlways, 0),
+		State:  memState{},
+		Out:    io.Discard,
+		Sleep:  func(context.Context, time.Duration) error { return nil },
+	}
+	res, err := r.Run(context.Background(), []Item{{Kind: KindLike, ID: "stale"}})
+	if err != nil || res.Removed != 1 {
+		t.Fatalf("res = %+v, err = %v; want 1 removed", res, err)
+	}
+	if f.liked["stale"] {
+		t.Errorf("post left liked after retry; calls = %v", f.calls)
+	}
+}
+
+type memState map[string]string
+
+func (m memState) Record(key, status string) error { m[key] = status; return nil }
+
+func TestRunner(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	var slept []time.Duration
+	errs := map[string][]error{
+		"2": {&RateLimitError{Reset: now.Add(time.Minute)}},
+		"3": {ErrGone},
+		"4": {errors.New("boom")},
+	}
+	st := memState{}
+	r := &Runner{
+		Action: func(_ context.Context, it Item) error {
+			e := errs[it.ID]
+			if len(e) == 0 {
+				return nil
+			}
+			errs[it.ID] = e[1:]
+			return e[0]
+		},
+		State: st,
+		Out:   io.Discard,
+		Now:   func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil },
+	}
+	in := []Item{{Kind: KindPost, ID: "1"}, {Kind: KindPost, ID: "2"}, {Kind: KindPost, ID: "3"}, {Kind: KindPost, ID: "4"}}
+
+	res, err := r.Run(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Removed != 2 || res.Gone != 1 || res.Failed != 1 {
+		t.Errorf("result = %+v, want 2 removed, 1 gone, 1 failed", res)
+	}
+	if len(slept) != 1 || slept[0] != time.Minute+2*time.Second {
+		t.Errorf("slept = %v, want one wait of 1m2s", slept)
+	}
+	if st["post:3"] != "gone" || st["post:1"] != "removed" {
+		t.Errorf("state = %v", st)
+	}
+	if _, ok := st["post:4"]; ok {
+		t.Error("failed item must not be recorded, so a rerun retries it")
+	}
+}
+
+func TestRunnerStopsOnFatal(t *testing.T) {
+	calls := 0
+	r := &Runner{
+		Action: func(context.Context, Item) error { calls++; return ErrFatal },
+		State:  memState{},
+		Out:    io.Discard,
+	}
+	_, err := r.Run(context.Background(), []Item{{ID: "1"}, {ID: "2"}})
+	if !errors.Is(err, ErrFatal) || calls != 1 {
+		t.Errorf("err = %v after %d calls, want fatal after 1", err, calls)
+	}
+}
