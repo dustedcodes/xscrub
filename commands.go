@@ -33,11 +33,18 @@ func (o *options) register(fs *flag.FlagSet) {
 	o.pricing = purge.DefaultPricing
 	fs.StringVar(&o.archive, "archive", "", "path to your X archive (.zip or extracted folder)")
 	fs.StringVar(&o.statePath, "state", "xscrub-state.jsonl", "progress file; items recorded here are skipped")
-	fs.DurationVar(&o.delay, "delay", time.Second, "web mode: pause between items")
+	fs.DurationVar(&o.delay, "delay", purge.DefaultWebLimits.Delay, "web mode: pause between items")
 	fs.Float64Var(&o.pricing.PerDelete, "price-delete", o.pricing.PerDelete, "api mode: USD per delete or unlike")
 	fs.Float64Var(&o.pricing.PerLike, "price-like", o.pricing.PerLike, "api mode: USD per like (for -relike)")
 	fs.Float64Var(&o.pricing.PerUserRead, "price-user-read", o.pricing.PerUserRead, "api mode: USD per user lookup")
 	fs.IntVar(&o.pricing.RequestsPerWindow, "rate", o.pricing.RequestsPerWindow, "api mode: requests allowed per 15 minutes")
+}
+
+// webLimits returns the web-mode pacing for estimates, with the -delay flag.
+func (o *options) webLimits() purge.WebLimits {
+	l := purge.DefaultWebLimits
+	l.Delay = o.delay
+	return l
 }
 
 // load reads the archive and the list of items already done.
@@ -112,7 +119,7 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 	p.Println()
 	if err = purge.PrintEstimates(p, pick(
 		purge.EstimatePostsAPI(len(posts), o.pricing),
-		purge.EstimatePostsWeb(len(posts), o.delay))...); err != nil {
+		purge.EstimatePostsWeb(len(posts), o.webLimits()))...); err != nil {
 		return err
 	}
 
@@ -123,7 +130,7 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 	p.Println()
 	if err = purge.PrintEstimates(p, pick(
 		purge.EstimateLikesAPI(len(likes), relike, o.pricing),
-		purge.EstimateLikesWeb(len(likes), relike, o.delay))...); err != nil {
+		purge.EstimateLikesWeb(len(likes), relike, o.webLimits()))...); err != nil {
 		return err
 	}
 
@@ -177,7 +184,7 @@ func cmdPurge(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	items := purge.Select(purge.Posts(a), kinds, isDone(done), r.limit)
 
-	est := purge.EstimatePostsWeb(len(items), o.delay)
+	est := purge.EstimatePostsWeb(len(items), o.webLimits())
 	if r.mode == "api" {
 		est = purge.EstimatePostsAPI(len(items), o.pricing)
 	}
@@ -220,7 +227,7 @@ func cmdUnlike(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}
 	items := purge.Select(purge.Likes(a), nil, isDone(done), r.limit)
 
-	est := purge.EstimateLikesWeb(len(items), relike, o.delay)
+	est := purge.EstimateLikesWeb(len(items), relike, o.webLimits())
 	if r.mode == "api" {
 		est = purge.EstimateLikesAPI(len(items), relike, o.pricing)
 	}

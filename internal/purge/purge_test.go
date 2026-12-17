@@ -42,11 +42,53 @@ func TestEstimateLikesAPI(t *testing.T) {
 }
 
 func TestEstimateWeb(t *testing.T) {
-	if e := EstimatePostsWeb(90, 2*time.Second); e.CostUSD != 0 || e.Duration != 3*time.Minute {
-		t.Errorf("posts: got $%.2f %s, want $0 3m", e.CostUSD, e.Duration)
+	d := DefaultWebLimits // 1s delay + 0.4s request = 1.4s per item, 200 per 15m
+	slow := WebLimits{Delay: 5 * time.Second, RequestsPerWindow: 200, Window: 15 * time.Minute}
+	tests := []struct {
+		name string
+		got  Estimate
+		reqs int
+		want time.Duration
+	}{
+		{"no items", EstimatePostsWeb(0, d), 0, 0},
+		{"zero limits: delay only", EstimatePostsWeb(90, WebLimits{Delay: 2 * time.Second}), 90, 3 * time.Minute},
+		{"under the limit", EstimatePostsWeb(5, d), 5, 7 * time.Second},
+		{"exactly the limit", EstimatePostsWeb(200, d), 200, 4*time.Minute + 40*time.Second},
+		{"one over the limit waits a window", EstimatePostsWeb(201, d), 201, 15*time.Minute + 1400*time.Millisecond},
+		// The real run: 2,243 items hit the limit 11 times.
+		{"real archive", EstimatePostsWeb(2243, d), 2243, 11*15*time.Minute + 43*1400*time.Millisecond},
+		// 200 items at 5s take longer than the window, so the limit never bites.
+		{"pace slower than the limit", EstimatePostsWeb(400, slow), 400, 400 * 5 * time.Second},
+		{"likes auto like posts", EstimateLikesWeb(201, RelikeAuto, d), 201, 15*time.Minute + 1400*time.Millisecond},
+		{"likes never like posts", EstimateLikesWeb(5, RelikeNever, d), 5, 7 * time.Second},
+		{"likes always: zero limits", EstimateLikesWeb(90, RelikeAlways, WebLimits{Delay: 2 * time.Second}), 180, 6 * time.Minute},
+		// Like and unlike each count against their own limit: 201 of each.
+		{"likes always over the limit", EstimateLikesWeb(201, RelikeAlways, d), 402, 15*time.Minute + 2800*time.Millisecond},
 	}
-	if e := EstimateLikesWeb(90, RelikeAlways, 2*time.Second); e.Requests != 180 || e.Duration != 6*time.Minute {
-		t.Errorf("likes always: got %d requests %s, want 180 6m", e.Requests, e.Duration)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got.Mode != "web" || tt.got.CostUSD != 0 {
+				t.Errorf("got mode %q cost $%.2f, want web $0", tt.got.Mode, tt.got.CostUSD)
+			}
+			if tt.got.Requests != tt.reqs {
+				t.Errorf("requests = %d, want %d", tt.got.Requests, tt.reqs)
+			}
+			if tt.got.Duration != tt.want {
+				t.Errorf("duration = %s, want %s", tt.got.Duration, tt.want)
+			}
+		})
+	}
+}
+
+func TestEstimateWebNote(t *testing.T) {
+	if n := EstimatePostsWeb(1, DefaultWebLimits).Note; !strings.Contains(n, "1s between items, 200 per 15m") {
+		t.Errorf("default note = %q, want the delay and the rate limit", n)
+	}
+	if n := EstimatePostsWeb(1, WebLimits{Delay: 3 * time.Second}).Note; !strings.HasSuffix(n, "3s between items") {
+		t.Errorf("unlimited note = %q, want no rate limit", n)
+	}
+	if n := EstimateLikesWeb(1, RelikeAlways, DefaultWebLimits).Note; !strings.HasSuffix(n, ", like + unlike each") {
+		t.Errorf("always note = %q", n)
 	}
 }
 

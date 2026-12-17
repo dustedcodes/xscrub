@@ -99,7 +99,7 @@ You need **Go 1.27 or newer**.
 | **Cost** | Free | About **$0.01 per post or like** with X's pay-per-use API |
 | **What you need** | To be logged in to x.com in a browser | An X developer account with prepaid credits, and a one-time `xscrub login` |
 | **How it works** | Sends the same requests x.com makes when you click *Delete* or *Unlike* | X's official, documented API |
-| **Speed** | About 1 item per second (adjustable) | About 50 items per 15 minutes (X's rate limit) |
+| **Speed** | About 200 items per 15 minutes (x.com's rate limit) | About 50 items per 15 minutes (X's rate limit) |
 | **Risk** | Not an official API. It may break X's Terms of Service, and X can lock accounts it thinks are automated. It can also stop working when X changes its website. | Fully sanctioned by X, but it costs money |
 
 **Example:** 1,000 posts and 2,500 likes cost $0 in web mode and about $35 in api mode. Step 5 shows you the exact figures for your own archive.
@@ -250,14 +250,14 @@ Posts (xscrub purge):
 
   mode   cost     time (approx.)   based on
   api    $10.00   4h 45m           X pay-per-use, $0.010 per delete, 50 per 15m
-  web    $0.00    16m              free, logged-in x.com session, 1s between items
+  web    $0.00    1h 04m           free, logged-in x.com session, 1s between items, 200 per 15m
 
 Likes (xscrub unlike -relike auto):
   likes     2,500
 
   mode   cost     time (approx.)   based on
   api    $25.01   12h 15m          X pay-per-use, $0.010 per delete, 50 per 15m
-  web    $0.00    41m              free, logged-in x.com session, 1s between items, more if likes are stale
+  web    $0.00    3h 02m           free, logged-in x.com session, 1s between items, 200 per 15m, more if likes are stale
 ```
 
 This step doesn't contact X and needs no login.
@@ -376,7 +376,7 @@ Run `xscrub <command> -h` to see every flag.
 | `-limit N` | 0 (no limit) | Stop after N items |
 | `-yes` | off | Skip the confirmation prompt |
 | `-state` | `xscrub-state.jsonl` | Progress file; items listed in it are skipped |
-| `-delay` | `1s` | Web mode: pause between items. Raise it if you hit rate limits often |
+| `-delay` | `1s` | Web mode: pause between items. Raising it spreads the requests out but doesn't make the run faster, because x.com allows about 200 per 15 minutes either way |
 | `-only` | `all` | `purge` and `estimate`: any of `posts,replies,reposts` |
 | `-relike` | `auto` | `unlike` and `estimate`: `auto`, `always` or `never` |
 | `-price-delete`, `-price-like`, `-price-user-read`, `-rate` | X's current list prices | API mode: override prices and rate limits for estimates |
@@ -428,7 +428,7 @@ Run `xscrub <command> -h` to see every flag.
 : You're out of credits. Top up in the developer console, then run the same command again.
 
 **"rate limited, resuming in …"**
-: This is normal. X limits how fast you can make changes, so `xscrub` waits and then carries on by itself. In web mode you can raise `-delay`, for example to `-delay 3s`, to hit the limit less often.
+: This is normal. X limits how fast you can make changes, so `xscrub` waits and then carries on by itself. In web mode, x.com allows about 200 deletions per 15 minutes, so expect a pause of about 10 minutes after every 200 items. The estimate already includes these pauses. Raising `-delay`, for example to `-delay 5s`, spreads the requests out so you hit the limit less often, but the run takes about as long.
 
 **My like count isn't zero**
 : See [Stale likes and `-relike`](#stale-likes-and--relike). Also, X's counters can lag behind for a while.

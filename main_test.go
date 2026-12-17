@@ -36,10 +36,21 @@ func TestEstimateCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Posts: 2 deletes at $0.01. Likes: 1 unlike + 1 like + 1 user lookup.
-	for _, want := range []string{"xscrub purge", "$0.02", "xscrub unlike -relike always", "$0.04", "web", "$0.00"} {
+	for _, want := range []string{"xscrub purge", "$0.02", "xscrub unlike -relike always", "$0.04", "web", "$0.00", "200 per 15m"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestEstimateCommandUsesDelay(t *testing.T) {
+	dir := writeArchive(t)
+	out, err := runCmd(t, "estimate", "-archive", dir, "-mode", "web", "-delay", "3s", "-state", filepath.Join(dir, "s.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "3s between items, 200 per 15m") {
+		t.Errorf("web estimate should use -delay:\n%s", out)
 	}
 }
 

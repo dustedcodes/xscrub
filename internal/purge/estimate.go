@@ -75,25 +75,47 @@ func EstimateLikesAPI(n int, mode Relike, p Pricing) Estimate {
 	return e
 }
 
+// WebLimits describes how fast the x.com web session gets through items.
+// The zero value means no pause, no request time and no rate limit.
+type WebLimits struct {
+	Delay             time.Duration // pause between items (-delay)
+	RequestTime       time.Duration // typical round trip of one request
+	RequestsPerWindow int           // requests allowed per window, per operation; 0 means unlimited
+	Window            time.Duration // rate-limit window
+}
+
+// DefaultWebLimits is based on real runs in December 2026: a request took
+// about 0.4s, and x.com allowed 200 post deletions per 15 minutes before
+// rate limiting. The same limit is assumed for liking and unliking, which
+// each have their own counter.
+var DefaultWebLimits = WebLimits{
+	Delay:             time.Second,
+	RequestTime:       400 * time.Millisecond,
+	RequestsPerWindow: 200,
+	Window:            15 * time.Minute,
+}
+
 // EstimatePostsWeb estimates deleting n posts through the x.com web session.
-func EstimatePostsWeb(n int, delay time.Duration) Estimate {
+func EstimatePostsWeb(n int, l WebLimits) Estimate {
 	return Estimate{
 		Mode:     "web",
-		Note:     webNote(delay),
+		Note:     l.note(),
 		Requests: n,
-		Duration: time.Duration(n) * delay,
+		Duration: l.duration(n, l.Delay+l.RequestTime),
 	}
 }
 
 // EstimateLikesWeb estimates removing n likes through the x.com web session.
 // In auto mode, each stale like adds two more requests, which can't be known
 // in advance.
-func EstimateLikesWeb(n int, mode Relike, delay time.Duration) Estimate {
-	e := EstimatePostsWeb(n, delay)
+func EstimateLikesWeb(n int, mode Relike, l WebLimits) Estimate {
+	e := EstimatePostsWeb(n, l)
 	switch mode {
 	case RelikeAlways:
+		// Like, pause, unlike, pause. Liking and unliking are rate-limited
+		// separately, so each still makes n requests against its own limit.
 		e.Requests *= 2
-		e.Duration *= 2
+		e.Duration = l.duration(n, 2*(l.Delay+l.RequestTime))
 		e.Note += ", like + unlike each"
 	case RelikeAuto:
 		e.Note += ", more if likes are stale"
@@ -105,8 +127,28 @@ func (p Pricing) note() string {
 	return fmt.Sprintf("X pay-per-use, $%.3f per delete, %d per %s", p.PerDelete, p.RequestsPerWindow, short(p.Window))
 }
 
-func webNote(delay time.Duration) string {
-	return fmt.Sprintf("free, logged-in x.com session, %s between items", short(delay))
+func (l WebLimits) note() string {
+	s := fmt.Sprintf("free, logged-in x.com session, %s between items", short(l.Delay))
+	if l.RequestsPerWindow > 0 && l.Window > 0 {
+		s += fmt.Sprintf(", %d per %s", l.RequestsPerWindow, short(l.Window))
+	}
+	return s
+}
+
+// duration estimates n items that each take perItem, where every operation
+// may run at most RequestsPerWindow times per Window. Once a window's
+// requests are used up, the run waits for the window to end.
+func (l WebLimits) duration(n int, perItem time.Duration) time.Duration {
+	if n <= 0 {
+		return 0
+	}
+	if l.RequestsPerWindow <= 0 || l.Window <= 0 || n <= l.RequestsPerWindow {
+		return time.Duration(n) * perItem
+	}
+	full := (n - 1) / l.RequestsPerWindow // windows that hit the limit
+	rest := n - full*l.RequestsPerWindow
+	window := max(time.Duration(l.RequestsPerWindow)*perItem, l.Window)
+	return time.Duration(full)*window + time.Duration(rest)*perItem
 }
 
 func (p Pricing) wait(n int) time.Duration {
