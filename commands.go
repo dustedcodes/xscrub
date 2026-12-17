@@ -18,20 +18,24 @@ import (
 	"github.com/dustedcodes/xscrub/internal/out"
 	"github.com/dustedcodes/xscrub/internal/purge"
 	"github.com/dustedcodes/xscrub/internal/state"
+	"github.com/dustedcodes/xscrub/internal/userlist"
+	"github.com/dustedcodes/xscrub/internal/xapi"
 	"github.com/dustedcodes/xscrub/internal/xweb"
 )
 
 // options holds the flags shared by every command.
 type options struct {
 	archive   string
+	users     string
 	statePath string
 	delay     time.Duration
 	pricing   purge.Pricing
 }
 
+// register adds the flags every command has. Commands add -archive and
+// -users themselves, depending on what they read.
 func (o *options) register(fs *flag.FlagSet) {
 	o.pricing = purge.DefaultPricing
-	fs.StringVar(&o.archive, "archive", "", "path to your X archive (.zip or extracted folder)")
 	fs.StringVar(&o.statePath, "state", "xscrub-state.jsonl", "progress file; items recorded here are skipped")
 	fs.DurationVar(&o.delay, "delay", purge.DefaultWebLimits.Delay, "web mode: pause between items")
 	fs.Float64Var(&o.pricing.PerDelete, "price-delete", o.pricing.PerDelete, "api mode: USD per delete or unlike")
@@ -47,10 +51,20 @@ func (o *options) webLimits() purge.WebLimits {
 	return l
 }
 
+func (o *options) registerArchive(fs *flag.FlagSet) {
+	fs.StringVar(&o.archive, "archive", "", "path to your X archive (.zip or extracted folder)")
+}
+
+func (o *options) registerUsers(fs *flag.FlagSet) {
+	fs.StringVar(&o.users, "users", "", "text file of accounts to unfollow, one @handle, profile URL or id:<user ID> per line")
+}
+
+const errNoArchive = "-archive is required (request yours on x.com: Settings > Your account > Download an archive of your data)"
+
 // load reads the archive and the list of items already done.
 func (o *options) load() (*archive.Archive, map[string]bool, error) {
 	if o.archive == "" {
-		return nil, nil, errors.New("-archive is required (request yours on x.com: Settings > Your account > Download an archive of your data)")
+		return nil, nil, errors.New(errNoArchive)
 	}
 	done, err := state.Read(o.statePath)
 	if err != nil {
@@ -63,6 +77,34 @@ func (o *options) load() (*archive.Archive, map[string]bool, error) {
 	return a, done, nil
 }
 
+// loadUsers reads the user list and the list of items already done.
+func (o *options) loadUsers() ([]purge.Item, map[string]bool, error) {
+	if o.users == "" {
+		return nil, nil, errors.New("-users is required: a text file with one account to unfollow per line")
+	}
+	done, err := state.Read(o.statePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	users, err := userlist.Open(o.users)
+	if err != nil {
+		return nil, nil, err
+	}
+	return purge.Follows(users), done, nil
+}
+
+// handleLookups counts the follows given by handle, which api mode must look
+// up to find their user IDs.
+func handleLookups(items []purge.Item) int {
+	n := 0
+	for _, it := range items {
+		if it.User.ID == "" {
+			n++
+		}
+	}
+	return n
+}
+
 func isDone(done map[string]bool) func(string) bool {
 	return func(k string) bool { return done[k] }
 }
@@ -72,6 +114,8 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	var o options
 	o.register(fs)
+	o.registerArchive(fs)
+	o.registerUsers(fs)
 	only := fs.String("only", "all", "posts to include: comma-separated posts, replies, reposts, or all")
 	relikeFlag := fs.String("relike", string(purge.RelikeAuto), "stale-like workaround to estimate: auto, always or never")
 	mode := fs.String("mode", "both", "mode to estimate: api, web or both")
@@ -90,18 +134,11 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("unknown -mode %q (use api, web or both)", *mode)
 	}
 
-	a, done, err := o.load()
-	if err != nil {
-		return err
+	if o.archive == "" && o.users == "" {
+		return errors.New(errNoArchive + "; or pass -users to estimate unfollowing")
 	}
-	posts := purge.Select(purge.Posts(a), kinds, isDone(done), 0)
-	likes := purge.Select(purge.Likes(a), nil, isDone(done), 0)
 
 	p := out.New(stdout)
-	if len(done) > 0 {
-		p.Printf("Skipping %d items already removed (from %s).\n\n", len(done), o.statePath)
-	}
-
 	pick := func(api, web purge.Estimate) []purge.Estimate {
 		switch *mode {
 		case "api":
@@ -112,29 +149,77 @@ func cmdEstimate(args []string, stdout, stderr io.Writer) error {
 		return []purge.Estimate{api, web}
 	}
 
+	var done map[string]bool
+	var a *archive.Archive
+	var follows []purge.Item
+	if o.archive != "" {
+		if a, done, err = o.load(); err != nil {
+			return err
+		}
+	}
+	if o.users != "" {
+		if follows, done, err = o.loadUsers(); err != nil {
+			return err
+		}
+		follows = purge.Select(follows, nil, isDone(done), 0)
+	}
+	if len(done) > 0 {
+		p.Printf("Skipping %d items already removed (from %s).\n\n", len(done), o.statePath)
+	}
+
+	if a != nil {
+		if err = estimateArchive(p, a, kinds, relike, done, pick, o); err != nil {
+			return err
+		}
+	}
+	if o.users != "" {
+		if a != nil {
+			p.Println()
+		}
+		p.Println("Follows (xscrub unfollow):")
+		if err = purge.PrintCounts(p, follows, []purge.Kind{purge.KindFollow}); err != nil {
+			return err
+		}
+		p.Println()
+		if err = purge.PrintEstimates(p, pick(
+			purge.EstimateFollowsAPI(len(follows), handleLookups(follows), o.pricing),
+			purge.EstimateFollowsWeb(len(follows), o.webLimits()))...); err != nil {
+			return err
+		}
+	}
+
+	p.Println("\nAPI prices are X's pay-per-use list prices; check docs.x.com before you run.")
+	return p.Err()
+}
+
+// estimateArchive prints the posts and likes sections of "xscrub estimate".
+func estimateArchive(p *out.Writer, a *archive.Archive, kinds map[purge.Kind]bool, relike purge.Relike,
+	done map[string]bool, pick func(api, web purge.Estimate) []purge.Estimate, o options,
+) error {
+	posts := purge.Select(purge.Posts(a), kinds, isDone(done), 0)
+	likes := purge.Select(purge.Likes(a), nil, isDone(done), 0)
+
 	p.Println("Posts (xscrub purge):")
-	if err = purge.PrintCounts(p, posts, purge.PostKinds); err != nil {
+	if err := purge.PrintCounts(p, posts, purge.PostKinds); err != nil {
 		return err
 	}
 	p.Println()
-	if err = purge.PrintEstimates(p, pick(
+	if err := purge.PrintEstimates(p, pick(
 		purge.EstimatePostsAPI(len(posts), o.pricing),
 		purge.EstimatePostsWeb(len(posts), o.webLimits()))...); err != nil {
 		return err
 	}
 
 	p.Printf("\nLikes (xscrub unlike -relike %s):\n", relike)
-	if err = purge.PrintCounts(p, likes, []purge.Kind{purge.KindLike}); err != nil {
+	if err := purge.PrintCounts(p, likes, []purge.Kind{purge.KindLike}); err != nil {
 		return err
 	}
 	p.Println()
-	if err = purge.PrintEstimates(p, pick(
+	if err := purge.PrintEstimates(p, pick(
 		purge.EstimateLikesAPI(len(likes), relike, o.pricing),
 		purge.EstimateLikesWeb(len(likes), relike, o.webLimits()))...); err != nil {
 		return err
 	}
-
-	p.Println("\nAPI prices are X's pay-per-use list prices; check docs.x.com before you run.")
 	return p.Err()
 }
 
@@ -166,6 +251,7 @@ func cmdPurge(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var o options
 	var r runFlags
 	o.register(fs)
+	o.registerArchive(fs)
 	r.register(fs)
 	only := fs.String("only", "all", "what to delete: comma-separated posts, replies, reposts, or all")
 	if err := fs.Parse(args); err != nil {
@@ -208,6 +294,7 @@ func cmdUnlike(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	var o options
 	var r runFlags
 	o.register(fs)
+	o.registerArchive(fs)
 	r.register(fs)
 	relikeFlag := fs.String("relike", string(purge.RelikeAuto),
 		"stale likes that X won't unlike directly: auto (like again and unlike when X says the post isn't liked), always, or never")
@@ -264,12 +351,63 @@ func cmdUnlike(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	}, stdin, stdout, stderr)
 }
 
+func cmdUnfollow(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("unfollow", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var o options
+	var r runFlags
+	o.register(fs)
+	o.registerUsers(fs)
+	r.register(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := r.validate(); err != nil {
+		return err
+	}
+	all, done, err := o.loadUsers()
+	if err != nil {
+		return err
+	}
+	items := purge.Select(all, nil, isDone(done), r.limit)
+
+	est := purge.EstimateFollowsWeb(len(items), o.webLimits())
+	var notes []string
+	if r.mode == "api" {
+		lookups := handleLookups(items)
+		est = purge.EstimateFollowsAPI(len(items), lookups, o.pricing)
+		if lookups > 0 {
+			notes = append(notes, fmt.Sprintf("%d accounts are given by @handle; api mode looks each one up first (a paid user lookup).\n"+
+				"Write them as id:<user ID> to skip the lookups.", lookups))
+		}
+	}
+	return execute(job{
+		opts:      o,
+		run:       r,
+		verb:      "unfollow",
+		items:     items,
+		kinds:     []purge.Kind{purge.KindFollow},
+		est:       est,
+		notes:     notes,
+		apiScopes: []string{"follows.write"},
+		action: func(c client) purge.Action {
+			return func(ctx context.Context, it purge.Item) error { return c.Unfollow(ctx, it.User) }
+		},
+	}, stdin, stdout, stderr)
+}
+
 // client is what both modes can do.
 type client interface {
 	DeletePost(ctx context.Context, id string) error
 	Like(ctx context.Context, id string) error
 	Unlike(ctx context.Context, id string) error
+	Unfollow(ctx context.Context, u userlist.User) error
 }
+
+var (
+	_ client = (*xapi.Client)(nil)
+	_ client = (*xweb.Client)(nil)
+)
 
 type job struct {
 	opts   options
@@ -280,7 +418,10 @@ type job struct {
 	est    purge.Estimate
 	notes  []string
 	webOps []string // GraphQL operations needed in web mode
-	action func(client) purge.Action
+	// apiScopes are the OAuth 2.0 scopes needed in api mode beyond those
+	// every xscrub token has had.
+	apiScopes []string
+	action    func(client) purge.Action
 }
 
 func execute(j job, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -354,7 +495,7 @@ func printPlan(p *out.Writer, j job) error {
 // connect builds the client for the chosen mode.
 func connect(ctx context.Context, j job, p *out.Writer) (client, func() float64, error) {
 	if j.run.mode == "api" {
-		ac, err := newAPIClient(j.opts.pricing, p)
+		ac, err := newAPIClient(j.opts.pricing, p, j.apiScopes...)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +28,10 @@ const (
 
 // Scopes are the permissions xscrub asks for: deleting posts needs
 // tweet.read, tweet.write and users.read; liking and unliking need
-// like.write; offline.access returns a refresh token, so a purge that runs for
-// hours outlives the 2-hour access token.
-var Scopes = []string{"tweet.read", "tweet.write", "users.read", "like.write", "offline.access"}
+// like.write; unfollowing needs follows.write; offline.access returns a
+// refresh token, so a purge that runs for hours outlives the 2-hour access
+// token.
+var Scopes = []string{"tweet.read", "tweet.write", "users.read", "like.write", "follows.write", "offline.access"}
 
 // Token is a saved OAuth 2.0 user token.
 type Token struct {
@@ -38,6 +40,25 @@ type Token struct {
 	RefreshToken string    `json:"refresh_token,omitempty"`
 	Expiry       time.Time `json:"expiry"`
 	Scope        string    `json:"scope,omitempty"`
+}
+
+// HasScopes reports whether the token was granted all of scopes. A token
+// whose scopes X didn't report is assumed to have them, and requests fail
+// with an HTTP 403 if it doesn't.
+func (t *Token) HasScopes(scopes ...string) bool {
+	if t == nil {
+		return false
+	}
+	if t.Scope == "" {
+		return true
+	}
+	granted := strings.Fields(t.Scope)
+	for _, s := range scopes {
+		if !slices.Contains(granted, s) {
+			return false
+		}
+	}
+	return true
 }
 
 // OAuth2Config describes the X app that xscrub signs in through.

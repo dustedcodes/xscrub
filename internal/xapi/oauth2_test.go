@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -203,5 +204,25 @@ func TestConfidentialClientUsesBasicAuth(t *testing.T) {
 	cfg.TokenURL = srv.URL
 	if _, err := cfg.Refresh(context.Background(), "r"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTokenHasScopes(t *testing.T) {
+	tok := &Token{Scope: "tweet.read users.read follows.write"}
+	if !tok.HasScopes("follows.write", "users.read") || !tok.HasScopes() {
+		t.Error("granted scopes reported missing")
+	}
+	if tok.HasScopes("follows.write", "like.write") {
+		t.Error("missing like.write reported granted")
+	}
+	if !(&Token{}).HasScopes("follows.write") {
+		t.Error("a token without reported scopes should be assumed to have them")
+	}
+	var none *Token
+	if none.HasScopes() {
+		t.Error("nil token must not report scopes")
+	}
+	if !slices.Contains(Scopes, "follows.write") {
+		t.Error("login must ask for follows.write")
 	}
 }

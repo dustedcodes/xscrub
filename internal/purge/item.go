@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/dustedcodes/xscrub/internal/archive"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 // Kind is the type of thing to remove.
@@ -21,17 +22,23 @@ const (
 	KindRepost Kind = "repost"
 	// KindLike is a like of a post.
 	KindLike Kind = "like"
+	// KindFollow is an account you follow.
+	KindFollow Kind = "follow"
 )
 
 // PostKinds are removed by "xscrub purge", in this order. Likes have their
 // own command, "xscrub unlike".
 var PostKinds = []Kind{KindPost, KindReply, KindRepost}
 
-// Item is one thing to remove: a post to delete or a like to undo.
+// Item is one thing to remove: a post to delete, a like to undo or an
+// account to unfollow.
 type Item struct {
 	Kind Kind
-	ID   string // the post ID; for likes, the ID of the liked post
+	// ID is the post ID; for likes, the ID of the liked post; for follows,
+	// User.String() (the numeric user ID, or the @handle).
+	ID   string
 	Text string
+	User userlist.User // for follows, the account to unfollow
 }
 
 // Key identifies the item in the progress file.
@@ -66,6 +73,15 @@ func Likes(a *archive.Archive) []Item {
 	return items
 }
 
+// Follows lists the accounts to unfollow, in the order given.
+func Follows(users []userlist.User) []Item {
+	items := make([]Item, len(users))
+	for i, u := range users {
+		items[i] = Item{Kind: KindFollow, ID: u.String(), User: u}
+	}
+	return items
+}
+
 // ParseKinds parses a comma-separated list of post kinds such as
 // "posts,replies", or "all".
 func ParseKinds(s string) (map[Kind]bool, error) {
@@ -85,6 +101,8 @@ func ParseKinds(s string) (map[Kind]bool, error) {
 			out[KindRepost] = true
 		case "like", "likes":
 			return nil, fmt.Errorf(`likes are removed with "xscrub unlike"`)
+		case "follow", "follows", "following":
+			return nil, fmt.Errorf(`follows are removed with "xscrub unfollow"`)
 		default:
 			return nil, fmt.Errorf("unknown kind %q (use posts, replies, reposts or all)", f)
 		}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/dustedcodes/xscrub/internal/purge"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 const fakeBearer = "AAAAAAAAAAAAAAAAAAAAAfakefakefakefakefakefakefakefake%3Dfake"
@@ -160,6 +161,103 @@ func FuzzClassify(f *testing.F) {
 		}
 		if errors.Is(err, purge.ErrNotLiked) && op != OpUnfavoriteTweet {
 			t.Fatalf("%s returned ErrNotLiked", op)
+		}
+	})
+}
+
+func TestUnfollow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/i/api/1.1/friendships/destroy.json" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Csrf-Token") != "c" || r.Header.Get("Authorization") != "Bearer "+fakeBearer ||
+			r.Header.Get("Cookie") != "auth_token=a; ct0=c" {
+			t.Errorf("missing auth headers")
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if r.PostForm.Get("user_id") != "" && r.PostForm.Get("screen_name") != "" {
+			t.Errorf("sent both user_id and screen_name")
+		}
+		switch r.PostForm.Get("user_id") + r.PostForm.Get("screen_name") {
+		case "12", "jack":
+			w.Write([]byte(`{"id_str":"12","screen_name":"jack","following":false}`))
+		case "nobody":
+			w.WriteHeader(http.StatusNotFound)
+			w.Write([]byte(`{"errors":[{"code":50,"message":"User not found."}]}`))
+		case "suspended":
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"errors":[{"code":63,"message":"User has been suspended."}]}`))
+		case "limited":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "expired":
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"errors":[{"code":32,"message":"Could not authenticate you."}]}`))
+		case "locked":
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte(`{"errors":[{"code":64,"message":"Your account is suspended."}]}`))
+		case "broken":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	// No GraphQL query IDs are needed, only the bearer.
+	c := New(Session{"a", "c"}, Config{Bearer: fakeBearer})
+	c.BaseURL = srv.URL
+	ctx := context.Background()
+
+	check := func(u userlist.User, want error) {
+		t.Helper()
+		err := c.Unfollow(ctx, u)
+		if want == nil && err != nil || want != nil && !errors.Is(err, want) {
+			t.Errorf("%s: err = %v, want %v", u, err, want)
+		}
+	}
+	check(userlist.User{ID: "12"}, nil)
+	check(userlist.User{Handle: "jack"}, nil)
+	check(userlist.User{Handle: "nobody"}, purge.ErrGone)
+	check(userlist.User{Handle: "suspended"}, purge.ErrGone)
+	check(userlist.User{Handle: "expired"}, purge.ErrFatal)
+	check(userlist.User{Handle: "locked"}, purge.ErrFatal)
+
+	var rl *purge.RateLimitError
+	if err := c.Unfollow(ctx, userlist.User{Handle: "limited"}); !errors.As(err, &rl) {
+		t.Errorf("limited: err = %v, want rate limit", err)
+	}
+	if err := c.Unfollow(ctx, userlist.User{Handle: "broken"}); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("broken: err = %v, want a non-fatal error", err)
+	}
+	if err := c.Unfollow(ctx, userlist.User{}); err == nil {
+		t.Error("empty user: expected error")
+	}
+
+	// A 404 without a "user not found" code means the endpoint is gone: stop,
+	// rather than record every account as already unfollowed.
+	c.BaseURL = srv.URL + "/moved"
+	check(userlist.User{Handle: "jack"}, purge.ErrFatal)
+
+	c.Config.Bearer = ""
+	check(userlist.User{Handle: "jack"}, purge.ErrFatal)
+}
+
+func FuzzClassifyUnfollow(f *testing.F) {
+	f.Add(200, []byte(`{"id_str":"1"}`))
+	f.Add(404, []byte(`{"errors":[{"code":50,"message":"User not found."}]}`))
+	f.Add(403, []byte(`{"errors":[{"code":63}]}`))
+	f.Add(200, []byte(`{"errors":[{"code":88}]}`))
+	f.Add(404, []byte(`<html>`))
+	f.Fuzz(func(t *testing.T, status int, body []byte) {
+		err := classifyUnfollow(status, http.Header{}, body)
+		if status >= 300 && err == nil {
+			t.Fatalf("HTTP %d classified as success", status)
+		}
+		if errors.Is(err, purge.ErrGone) {
+			if e, ok := firstGraphQLError(body); !ok || !goneUserCodes[e.Code] {
+				t.Fatalf("ErrGone without a user-gone error code: %q", body)
+			}
 		}
 	})
 }

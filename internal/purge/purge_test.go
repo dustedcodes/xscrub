@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dustedcodes/xscrub/internal/archive"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 func TestEstimatePostsAPI(t *testing.T) {
@@ -377,4 +378,40 @@ func FuzzParseKinds(f *testing.F) {
 			t.Fatalf("ParseKinds(%q) = %v", s, kinds)
 		}
 	})
+}
+
+func TestFollows(t *testing.T) {
+	items := Follows([]userlist.User{{Handle: "jack"}, {ID: "12"}})
+	if len(items) != 2 || items[0].Key() != "follow:@jack" || items[1].Key() != "follow:12" ||
+		items[0].User.Handle != "jack" || items[1].User.ID != "12" {
+		t.Errorf("Follows = %+v", items)
+	}
+	for _, bad := range []string{"follows", "following"} {
+		if _, err := ParseKinds(bad); err == nil || !strings.Contains(err.Error(), "xscrub unfollow") {
+			t.Errorf("ParseKinds(%q): err = %v, want a pointer to xscrub unfollow", bad, err)
+		}
+	}
+}
+
+func TestEstimateFollows(t *testing.T) {
+	// 100 unfollows + 40 handle lookups + 1 lookup of your own ID.
+	e := EstimateFollowsAPI(100, 40, DefaultPricing)
+	if e.Requests != 141 || math.Abs(e.CostUSD-1.41) > 1e-9 {
+		t.Errorf("got %d requests, $%.4f; want 141, $1.41", e.Requests, e.CostUSD)
+	}
+	if want := time.Duration(1) * 15 * time.Minute; e.Duration != want {
+		t.Errorf("duration = %s, want %s", e.Duration, want)
+	}
+	if !strings.Contains(e.Note, "per @handle lookup") {
+		t.Errorf("note %q should mention lookups", e.Note)
+	}
+	if ids := EstimateFollowsAPI(10, 0, DefaultPricing); strings.Contains(ids.Note, "lookup") || ids.Requests != 11 {
+		t.Errorf("IDs only: %+v", ids)
+	}
+	if none := EstimateFollowsAPI(0, 0, DefaultPricing); none.CostUSD != 0 || none.Requests != 0 {
+		t.Errorf("no follows should cost nothing, got %+v", none)
+	}
+	if w := EstimateFollowsWeb(10, DefaultWebLimits); w != EstimatePostsWeb(10, DefaultWebLimits) {
+		t.Errorf("web follows = %+v, want the same pacing as posts", w)
+	}
 }

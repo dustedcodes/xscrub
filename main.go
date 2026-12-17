@@ -1,4 +1,5 @@
-// Command xscrub purges your posts, replies, reposts and likes from X.
+// Command xscrub purges your posts, replies, reposts and likes from X, and
+// unfollows the accounts you list.
 //
 // Scrub-a-dub-dub, all your X posts and likes down the tub.
 package main
@@ -17,14 +18,16 @@ var version = "dev"
 const usage = `xscrub: scrub-a-dub-dub, all your X posts and likes down the tub.
 
 Purge your posts, replies, reposts and likes from X, using the list of
-everything you ever did from your X data archive.
+everything you ever did from your X data archive, and unfollow accounts
+listed in a text file (one @handle, profile URL or id:<user ID> per line).
 
 Usage:
-  xscrub estimate -archive <zip|dir> [flags]              compare cost and time of each mode
-  xscrub purge    -archive <zip|dir> -mode api|web [flags]  delete posts, replies and reposts
-  xscrub unlike   -archive <zip|dir> -mode api|web [flags]  remove likes
-  xscrub login    -client-id <id>                           sign in to the X API (OAuth 2.0)
-  xscrub logout                                             revoke and delete the saved token
+  xscrub estimate -archive <zip|dir> [-users <file>] [flags]  compare cost and time of each mode
+  xscrub purge    -archive <zip|dir> -mode api|web [flags]    delete posts, replies and reposts
+  xscrub unlike   -archive <zip|dir> -mode api|web [flags]    remove likes
+  xscrub unfollow -users <file> -mode api|web [flags]         unfollow the accounts listed in a text file
+  xscrub login    -client-id <id>                             sign in to the X API (OAuth 2.0)
+  xscrub logout                                               revoke and delete the saved token
   xscrub version
 
 Modes:
@@ -58,6 +61,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return cmdPurge(args[1:], stdin, stdout, stderr)
 	case "unlike":
 		return cmdUnlike(args[1:], stdin, stdout, stderr)
+	case "unfollow":
+		return cmdUnfollow(args[1:], stdin, stdout, stderr)
 	case "login":
 		return cmdLogin(args[1:], stdout, stderr)
 	case "logout":

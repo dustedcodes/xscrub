@@ -168,7 +168,10 @@ func cmdLogout(args []string, stdout, stderr io.Writer) error {
 
 // newAPIClient signs in with the OAuth 2.0 token from "xscrub login" if
 // there is one, and otherwise with OAuth 1.0a keys from the environment.
-func newAPIClient(pricing purge.Pricing, p *out.Writer) (*xapi.Client, error) {
+//
+// An OAuth 2.0 token from an older "xscrub login" may lack scopes that newer
+// commands need: that is reported here, before anything is changed.
+func newAPIClient(pricing purge.Pricing, p *out.Writer, scopes ...string) (*xapi.Client, error) {
 	prices := xapi.Prices{Delete: pricing.PerDelete, Like: pricing.PerLike, UserRead: pricing.PerUserRead}
 
 	path, err := tokenPath()
@@ -178,6 +181,10 @@ func newAPIClient(pricing purge.Pricing, p *out.Writer) (*xapi.Client, error) {
 	tok, err := loadToken(path)
 	switch {
 	case err == nil:
+		if !tok.HasScopes(scopes...) {
+			return nil, fmt.Errorf(`your "xscrub login" token doesn't allow this (it lacks %s); run "xscrub login" again to grant it`,
+				strings.Join(scopes, ", "))
+		}
 		cfg := xapi.NewOAuth2Config(tok.ClientID, os.Getenv("XSCRUB_CLIENT_SECRET"), "")
 		auth := xapi.NewOAuth2(cfg, tok, func(t *xapi.Token) error { return saveToken(path, t) })
 		p.Printf("Signing in with OAuth 2.0 (token from %s).\n\n", path)

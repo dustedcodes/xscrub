@@ -8,13 +8,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/dustedcodes/xscrub/internal/httpx"
 	"github.com/dustedcodes/xscrub/internal/purge"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 // DefaultBaseURL is the X web app.
@@ -26,6 +30,10 @@ const (
 	OpFavoriteTweet   = "FavoriteTweet"
 	OpUnfavoriteTweet = "UnfavoriteTweet"
 )
+
+// unfollowPath is the REST endpoint x.com's own Unfollow button calls. Unlike
+// the GraphQL operations it has no query ID, so it only needs the bearer.
+const unfollowPath = "/i/api/1.1/friendships/destroy.json"
 
 // Session holds the two cookies of a logged-in x.com browser session.
 type Session struct {
@@ -68,6 +76,28 @@ func (c *Client) Unlike(ctx context.Context, id string) error {
 	return c.mutate(ctx, OpUnfavoriteTweet, map[string]any{"tweet_id": id})
 }
 
+// Unfollow unfollows an account, by user ID or handle. An account that no
+// longer exists or is suspended returns purge.ErrGone.
+func (c *Client) Unfollow(ctx context.Context, u userlist.User) error {
+	form := url.Values{"skip_status": {"1"}}
+	switch {
+	case u.ID != "":
+		form.Set("user_id", u.ID)
+	case u.Handle != "":
+		form.Set("screen_name", u.Handle)
+	default:
+		return errors.New("no user ID or handle to unfollow")
+	}
+	if c.Config.Bearer == "" {
+		return fmt.Errorf("%w: no bearer token", purge.ErrFatal)
+	}
+	resp, err := c.post(ctx, unfollowPath, "application/x-www-form-urlencoded", strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	return classifyUnfollow(resp.Status, resp.Header, resp.Body)
+}
+
 func (c *Client) mutate(ctx context.Context, op string, vars map[string]any) error {
 	qid := c.Config.QueryIDs[op]
 	if qid == "" {
@@ -77,23 +107,27 @@ func (c *Client) mutate(ctx context.Context, op string, vars map[string]any) err
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.BaseURL+"/i/api/graphql/"+qid+"/"+op, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Config.Bearer)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Cookie", c.Session.cookie())
-	req.Header.Set("X-Csrf-Token", c.Session.CT0)
-	req.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
-	req.Header.Set("X-Twitter-Active-User", "yes")
-
-	resp, err := httpx.Do(c.HTTP, req, 1<<20)
+	resp, err := c.post(ctx, "/i/api/graphql/"+qid+"/"+op, "application/json", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	return classify(op, resp.Status, resp.Header, resp.Body)
+}
+
+// post sends an authenticated request to an x.com API path, the way the web
+// app does.
+func (c *Client) post(ctx context.Context, path, contentType string, body io.Reader) (httpx.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+path, body)
+	if err != nil {
+		return httpx.Response{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Config.Bearer)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Cookie", c.Session.cookie())
+	req.Header.Set("X-Csrf-Token", c.Session.CT0)
+	req.Header.Set("X-Twitter-Auth-Type", "OAuth2Session")
+	req.Header.Set("X-Twitter-Active-User", "yes")
+	return httpx.Do(c.HTTP, req, 1<<20)
 }
 
 // classify turns an x.com GraphQL response into nil or one of the purge
@@ -141,6 +175,34 @@ func classify(op string, status int, h http.Header, body []byte) error {
 		}
 	}
 	return fmt.Errorf("x.com %s: %s (code %d)", op, e.Message, e.Code)
+}
+
+// Error codes of x.com's REST API that mean the account to unfollow is gone:
+// "Sorry, that page does not exist", "User not found" and "User has been
+// suspended". Code 64 (your own account is suspended) is not among them.
+var goneUserCodes = map[int]bool{34: true, 50: true, 63: true}
+
+// classifyUnfollow turns a friendships/destroy response into nil or one of
+// the purge errors. It must never panic, whatever x.com sends back.
+func classifyUnfollow(status int, h http.Header, body []byte) error {
+	e, hasErr := firstGraphQLError(body) // the REST API uses the same error shape
+	switch {
+	case status == http.StatusTooManyRequests || (hasErr && e.Code == 88):
+		return &purge.RateLimitError{Reset: httpx.ResetTime(h, time.Now(), 15*time.Minute)}
+	case hasErr && goneUserCodes[e.Code]:
+		return purge.ErrGone
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return fmt.Errorf("%w: x.com rejected the session (HTTP %d); copy fresh auth_token and ct0 cookies from your browser: %s",
+			purge.ErrFatal, status, httpx.Snippet(body))
+	case status == http.StatusNotFound:
+		// Without a "user not found" code, the endpoint itself is gone.
+		return fmt.Errorf("%w: x.com's unfollow endpoint was not found (HTTP 404): %s", purge.ErrFatal, httpx.Snippet(body))
+	case status >= 300:
+		return fmt.Errorf("x.com: HTTP %d: %s", status, httpx.Snippet(body))
+	case hasErr:
+		return fmt.Errorf("x.com unfollow: %s (code %d)", e.Message, e.Code)
+	}
+	return nil
 }
 
 type graphQLError struct {

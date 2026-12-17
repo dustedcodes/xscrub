@@ -16,9 +16,9 @@ import (
 // estimate is based on. X can change these at any time, so every field can
 // be overridden from the command line.
 type Pricing struct {
-	PerDelete         float64       // USD per "Interaction: Delete" (delete a post, undo a like)
+	PerDelete         float64       // USD per "Interaction: Delete" (delete a post, undo a like, unfollow)
 	PerLike           float64       // USD per like, needed to re-like stale likes
-	PerUserRead       float64       // USD per user lookup (needed once for likes)
+	PerUserRead       float64       // USD per user lookup (once for likes and follows, plus one per @handle to unfollow)
 	RequestsPerWindow int           // requests allowed per window, per endpoint
 	Window            time.Duration // rate-limit window
 }
@@ -75,6 +75,25 @@ func EstimateLikesAPI(n int, mode Relike, p Pricing) Estimate {
 	return e
 }
 
+// EstimateFollowsAPI estimates unfollowing n accounts through the official
+// X API, of which lookups are given as @handles and must first be looked up
+// to find their user IDs.
+func EstimateFollowsAPI(n, lookups int, p Pricing) Estimate {
+	e := Estimate{Mode: "api", Note: p.note()}
+	if n == 0 {
+		return e
+	}
+	// Plus one lookup of your own user ID. Lookups have a much higher rate
+	// limit than unfollows, so only the unfollows set the pace.
+	e.Requests = n + lookups + 1
+	e.CostUSD = float64(n)*p.PerDelete + float64(lookups+1)*p.PerUserRead
+	e.Duration = p.wait(n)
+	if lookups > 0 {
+		e.Note += fmt.Sprintf(", +$%.3f per @handle lookup", p.PerUserRead)
+	}
+	return e
+}
+
 // WebLimits describes how fast the x.com web session gets through items.
 // The zero value means no pause, no request time and no rate limit.
 type WebLimits struct {
@@ -86,8 +105,8 @@ type WebLimits struct {
 
 // DefaultWebLimits is based on real runs in December 2026: a request took
 // about 0.4s, and x.com allowed 200 post deletions per 15 minutes before
-// rate limiting. The same limit is assumed for liking and unliking, which
-// each have their own counter.
+// rate limiting. The same limit is assumed for liking, unliking and
+// unfollowing, which each have their own counter.
 var DefaultWebLimits = WebLimits{
 	Delay:             time.Second,
 	RequestTime:       400 * time.Millisecond,
@@ -103,6 +122,12 @@ func EstimatePostsWeb(n int, l WebLimits) Estimate {
 		Requests: n,
 		Duration: l.duration(n, l.Delay+l.RequestTime),
 	}
+}
+
+// EstimateFollowsWeb estimates unfollowing n accounts through the x.com web
+// session. x.com accepts handles directly, so there are no lookups.
+func EstimateFollowsWeb(n int, l WebLimits) Estimate {
+	return EstimatePostsWeb(n, l)
 }
 
 // EstimateLikesWeb estimates removing n likes through the x.com web session.

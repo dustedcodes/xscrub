@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dustedcodes/xscrub/internal/purge"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 // The worked example from X's "Creating a signature" documentation.
@@ -184,6 +186,62 @@ func TestLikeAndUnlike(t *testing.T) {
 	}
 	// 1 user read + 2 likes (both 2xx) + 1 unlike; the 404 isn't counted.
 	if want := 0.01 + 2*0.015 + 0.01; math.Abs(c.Spent()-want) > 1e-9 {
+		t.Errorf("spent = %v, want %v", c.Spent(), want)
+	}
+}
+
+func TestUnfollow(t *testing.T) {
+	var calls []string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		switch {
+		case r.URL.Path == "/2/users/me":
+			w.Write([]byte(`{"data":{"id":"42"}}`))
+		case r.URL.Path == "/2/users/by/username/jack":
+			w.Write([]byte(`{"data":{"id":"12","username":"jack"}}`))
+		case r.URL.Path == "/2/users/by/username/nobody":
+			w.Write([]byte(`{"errors":[{"type":"https://api.x.com/2/problems/resource-not-found","title":"Not Found Error"}]}`))
+		case r.URL.Path == "/2/users/by/username/weird":
+			w.Write([]byte(`{"data":{"id":"../42/likes"}}`))
+		case r.Method == http.MethodDelete && (r.URL.Path == "/2/users/42/following/12" || r.URL.Path == "/2/users/42/following/7"):
+			w.Write([]byte(`{"data":{"following":false}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/2/users/42/following/404":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusTeapot)
+		}
+	})
+	ctx := context.Background()
+
+	if err := c.Unfollow(ctx, userlist.User{Handle: "jack"}); err != nil {
+		t.Errorf("unfollow @jack: %v", err)
+	}
+	if err := c.Unfollow(ctx, userlist.User{ID: "7"}); err != nil {
+		t.Errorf("unfollow 7: %v", err)
+	}
+	for _, u := range []userlist.User{{Handle: "nobody"}, {ID: "404"}} {
+		if err := c.Unfollow(ctx, u); !errors.Is(err, purge.ErrGone) {
+			t.Errorf("unfollow %s: err = %v, want ErrGone", u, err)
+		}
+	}
+	if err := c.Unfollow(ctx, userlist.User{Handle: "weird"}); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("unfollow @weird: err = %v, want a non-fatal error for a malformed lookup", err)
+	}
+
+	// An ID needs no lookup; a handle needs exactly one.
+	want := []string{
+		"GET /2/users/me", "GET /2/users/by/username/jack", "DELETE /2/users/42/following/12",
+		"DELETE /2/users/42/following/7",
+		"GET /2/users/by/username/nobody", "DELETE /2/users/42/following/404",
+		"GET /2/users/by/username/weird",
+	}
+	if !slices.Equal(calls, want) {
+		t.Errorf("calls = %q\nwant    %q", calls, want)
+	}
+	// Billed: me + 3 lookups (all HTTP 200, even the one reporting an
+	// error) + 2 unfollows; the 404 isn't counted.
+	if want := 0.01 + 3*0.01 + 2*0.01; math.Abs(c.Spent()-want) > 1e-9 {
 		t.Errorf("spent = %v, want %v", c.Spent(), want)
 	}
 }

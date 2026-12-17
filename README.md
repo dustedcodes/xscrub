@@ -6,10 +6,10 @@
 
 > **Scrub-a-dub-dub, all your X posts and likes down the tub.**
 
-`xscrub` is a small command-line tool that scrubs your X (formerly Twitter) history: your posts, replies, reposts and likes. It works from your X data archive, so it reaches everything you've ever posted, not just the last few thousand items the X timeline still shows.
+`xscrub` is a small command-line tool that scrubs your X (formerly Twitter) history: your posts, replies, reposts and likes. It works from your X data archive, so it reaches everything you've ever posted, not just the last few thousand items the X timeline still shows. It can also unfollow a list of accounts that you give it in a text file.
 
 > [!WARNING]
-> `xscrub` is in early development. Deleting posts, replies and reposts in web mode (`xscrub purge -mode web`) has been tested end to end against the real X; removing likes (`xscrub unlike`) and api mode have not been tested much yet. **Deleting is permanent.** Always start with `-dry-run` and then `-limit 5`.
+> `xscrub` is in early development. Deleting posts, replies and reposts in web mode (`xscrub purge -mode web`) has been tested end to end against the real X; removing likes (`xscrub unlike`), unfollowing (`xscrub unfollow`) and api mode have not been tested much yet. **Deleting is permanent.** Always start with `-dry-run` and then `-limit 5`.
 
 ---
 
@@ -24,11 +24,12 @@
 7. [Step 5: Check what will be removed and what it costs](#step-5-check-what-will-be-removed-and-what-it-costs)
 8. [Step 6: Delete your posts](#step-6-delete-your-posts)
 9. [Step 7: Remove your likes](#step-7-remove-your-likes)
-10. [Step 8: Check the result and clean up](#step-8-check-the-result-and-clean-up)
-11. [Reference](#reference)
-12. [Troubleshooting](#troubleshooting)
-13. [Disclaimer](#disclaimer)
-14. [Development](#development)
+10. [Step 8: Unfollow accounts](#step-8-unfollow-accounts)
+11. [Step 9: Check the result and clean up](#step-9-check-the-result-and-clean-up)
+12. [Reference](#reference)
+13. [Troubleshooting](#troubleshooting)
+14. [Disclaimer](#disclaimer)
+15. [Development](#development)
 
 ---
 
@@ -44,12 +45,13 @@
 2. `xscrub` reads that list and asks X to remove each item, one at a time.
 3. It records everything it has finished. If it's interrupted or rate-limited, running the same command again picks up where it stopped.
 
-There are two commands that remove things:
+There are three commands that remove things:
 
 | Command | Removes |
 |---|---|
-| `xscrub purge` | your posts, replies and reposts |
-| `xscrub unlike` | your likes |
+| `xscrub purge` | your posts, replies and reposts (from your archive) |
+| `xscrub unlike` | your likes (from your archive) |
+| `xscrub unfollow` | follows of the accounts listed in a text file (see [Step 8](#step-8-unfollow-accounts)) |
 
 ---
 
@@ -200,7 +202,8 @@ xscrub login -client-id YOUR_CLIENT_ID
 
 Your browser opens X's consent page. Check that it shows the account you want to clean up, then click **Authorize app**. The page then says *"xscrub is authorized"*, and the terminal confirms that you're logged in.
 
-- `xscrub` asks X for permission to read your account, delete posts, and like and unlike posts. It also asks for *offline access*, which lets it renew its sign-in for runs longer than two hours.
+- `xscrub` asks X for permission to read your account, delete posts, like and unlike posts, and unfollow accounts. It also asks for *offline access*, which lets it renew its sign-in for runs longer than two hours.
+- If you signed in with an older version of `xscrub`, which didn't ask for permission to unfollow, `xscrub unfollow` tells you to run `xscrub login` again.
 - The token is saved in your user config folder, readable only by you:
   - macOS: `~/Library/Application Support/xscrub/`
   - Linux: `~/.config/xscrub/`
@@ -338,12 +341,45 @@ The same second pass works in web mode if anything is left after an `auto` run.
 
 ---
 
-## Step 8: Check the result and clean up
+## Step 8: Unfollow accounts
 
-1. Open your profile on x.com and check the **Posts**, **Replies** and **Likes** tabs. The post and like counts can take a while to update.
+`xscrub unfollow` unfollows the accounts listed in a plain text file. It doesn't need your archive. Write one account per line, in any of these forms:
+
+```text
+# Lines starting with # are comments, and blank lines are ignored.
+@jack
+nasa                              # a handle without the @ works too
+https://x.com/someone             # a profile URL (x.com or twitter.com)
+https://x.com/i/user/783214       # a profile URL by user ID
+id:783214                         # a numeric user ID
+```
+
+A bare number such as `12345` is rejected, because it could be either a handle or a user ID. Write `@12345` for a handle or `id:12345` for an ID. Handles are not case-sensitive, and duplicates are skipped.
+
+Then follow the same pattern as before:
+
+```sh
+xscrub unfollow -users unfollow.txt -mode web -dry-run
+xscrub unfollow -users unfollow.txt -mode web -limit 5
+xscrub unfollow -users unfollow.txt -mode web
+```
+
+Type `unfollow` when asked to confirm. X doesn't notify the people you unfollow.
+
+- Accounts that no longer exist or are suspended are counted as *already gone*. Unfollowing an account you don't follow also counts as success.
+- To see the cost first, run `xscrub estimate -users unfollow.txt`. You can add `-archive` to include your posts and likes in the same estimate.
+- **In api mode,** X needs each account's numeric user ID, so `xscrub` looks up every `@handle` first. This is a paid user lookup, so an unfollow by handle costs about twice as much as one by `id:`. Web mode takes handles directly and is free.
+- The pay-per-use price of an unfollow, and the rate limit of about 50 per 15 minutes, are assumed to match deleting a post. Check X's price list.
+
+---
+
+## Step 9: Check the result and clean up
+
+1. Open your profile on x.com and check the **Posts**, **Replies** and **Likes** tabs, and your **Following** list. The post and like counts can take a while to update.
 2. If something is still there:
    - Run the same command again; failed items are retried.
    - For likes, try `-relike always` with a new `-state` file, as described in Step 7.
+   - For follows, check that the accounts in your list are written correctly. If an account has changed its handle since you wrote the list, its old handle no longer finds it; use its new handle or its `id:` instead.
    - Anything posted or liked after you requested the archive isn't in it. Remove those items by hand, or request a new archive.
 3. Clean up your credentials:
    - **Web mode:** log out of x.com in the browser you copied the cookies from.
@@ -358,11 +394,12 @@ The same second pass works in web mode if anything is left after an `auto` run.
 ### Commands
 
 ```
-xscrub estimate -archive <zip|folder> [flags]              compare cost and time of each mode
-xscrub purge    -archive <zip|folder> -mode api|web [flags]  delete posts, replies and reposts
-xscrub unlike   -archive <zip|folder> -mode api|web [flags]  remove likes
+xscrub estimate -archive <zip|folder> [-users <file>] [flags]  compare cost and time of each mode
+xscrub purge    -archive <zip|folder> -mode api|web [flags]    delete posts, replies and reposts
+xscrub unlike   -archive <zip|folder> -mode api|web [flags]    remove likes
+xscrub unfollow -users <file> -mode api|web [flags]            unfollow the accounts listed in a text file
 xscrub login    -client-id <id> [-redirect <url>] [-no-browser]  sign in to the X API (OAuth 2.0)
-xscrub logout                                               revoke the sign-in and delete the saved token
+xscrub logout                                                  revoke the sign-in and delete the saved token
 xscrub version
 ```
 
@@ -372,8 +409,9 @@ Run `xscrub <command> -h` to see every flag.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-archive` | none | Your X archive, as the `.zip` or an extracted folder |
-| `-mode` | none | `web` (free) or `api` (paid). Required for `purge` and `unlike` |
+| `-archive` | none | Your X archive, as the `.zip` or an extracted folder. Required for `purge` and `unlike` |
+| `-users` | none | `unfollow` and `estimate`: text file of accounts to unfollow, one per line (see [Step 8](#step-8-unfollow-accounts)) |
+| `-mode` | none | `web` (free) or `api` (paid). Required for `purge`, `unlike` and `unfollow` |
 | `-dry-run` | off | List what would be removed without contacting X |
 | `-limit N` | 0 (no limit) | Stop after N items |
 | `-yes` | off | Skip the confirmation prompt |
@@ -381,7 +419,7 @@ Run `xscrub <command> -h` to see every flag.
 | `-delay` | `1s` | Web mode: pause between items. Raising it spreads the requests out but doesn't make the run faster, because x.com allows about 200 per 15 minutes either way |
 | `-only` | `all` | `purge` and `estimate`: any of `posts,replies,reposts` |
 | `-relike` | `auto` | `unlike` and `estimate`: `auto`, `always` or `never` |
-| `-price-delete`, `-price-like`, `-price-user-read`, `-rate` | X's current list prices | API mode: override prices and rate limits for estimates |
+| `-price-delete`, `-price-like`, `-price-user-read`, `-rate` | X's current list prices | API mode: override prices and rate limits for estimates. Unfollows use `-price-delete`, and handle lookups use `-price-user-read` |
 
 ### Environment variables
 
@@ -414,6 +452,12 @@ Run `xscrub <command> -h` to see every flag.
 
   If you're comfortable with your browser's developer tools, you can set the values yourself. On x.com, open the **Network** tab, delete a test post, and find the `DeleteTweet` request. Its URL looks like `/i/api/graphql/<QUERY_ID>/DeleteTweet`, and its `authorization` header is `Bearer <TOKEN>`. Set `XSCRUB_QID_DELETE_TWEET` and `XSCRUB_WEB_BEARER` to those values. Do the same with a like and an unlike for `XSCRUB_QID_FAVORITE_TWEET` and `XSCRUB_QID_UNFAVORITE_TWEET`.
 
+**"unfollow.txt: line N: …"**
+: A line in your `-users` file isn't a handle, profile URL or `id:` entry. The message names the line; see [Step 8](#step-8-unfollow-accounts) for the accepted forms.
+
+**"your "xscrub login" token doesn't allow this"**
+: You signed in before `xscrub` could unfollow. Run `xscrub login` again to grant the new permission.
+
 **"X API refused the request (HTTP 403)"**
 : Your app isn't set to *Read and write*. Fix the permissions, then run `xscrub login` again. With OAuth 1.0a keys, also regenerate the Access Token and Secret (Step 4b).
 
@@ -439,7 +483,7 @@ Run `xscrub <command> -h` to see every flag.
 : Reposts are removed by deleting the repost's own ID from the archive.
 
 **Not covered yet**
-: DMs, bookmarks, follows and lists.
+: DMs, bookmarks, followers and lists. Follows are only removed for accounts you list; xscrub doesn't read them from your archive.
 
 ---
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/dustedcodes/xscrub/internal/httpx"
 	"github.com/dustedcodes/xscrub/internal/purge"
+	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
 // DefaultBaseURL is the X API host.
@@ -128,6 +129,55 @@ func (c *Client) Unlike(ctx context.Context, id string) error {
 		return purge.ErrNotLiked
 	}
 	return err
+}
+
+// Unfollow unfollows an account. A handle is first looked up to find the
+// account's user ID (a paid user lookup). An account that no longer exists
+// returns purge.ErrGone; unfollowing an account you don't follow succeeds.
+func (c *Client) Unfollow(ctx context.Context, u userlist.User) error {
+	uid, err := c.UserID(ctx)
+	if err != nil {
+		return err
+	}
+	target := u.ID
+	if target == "" {
+		if target, err = c.lookupHandle(ctx, u.Handle); err != nil {
+			return err
+		}
+	}
+	_, err = c.call(ctx, http.MethodDelete,
+		"/2/users/"+url.PathEscape(uid)+"/following/"+url.PathEscape(target), nil, c.Prices.Delete)
+	return err
+}
+
+// lookupHandle returns the user ID of a handle, or purge.ErrGone if no
+// account has it (anymore).
+func (c *Client) lookupHandle(ctx context.Context, handle string) (string, error) {
+	body, err := c.call(ctx, http.MethodGet, "/2/users/by/username/"+url.PathEscape(handle), nil, c.Prices.UserRead)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal(body, &r); err != nil || !isUserID(r.Data.ID) {
+		return "", fmt.Errorf("unexpected user lookup response: %s", httpx.Snippet(body))
+	}
+	return r.Data.ID, nil
+}
+
+func isUserID(s string) bool {
+	if s == "" || len(s) > 20 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) call(ctx context.Context, method, p string, payload any, price float64) ([]byte, error) {
