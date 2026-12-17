@@ -1,3 +1,5 @@
+![xscrub — Go Gopher scrubbing an X timeline clean](assets/banner.jpg)
+
 # xscrub
 
 [![CI](https://github.com/dustedcodes/xscrub/actions/workflows/build.yml/badge.svg)](https://github.com/dustedcodes/xscrub/actions/workflows/build.yml)
