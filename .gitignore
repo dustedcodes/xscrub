@@ -43,6 +43,7 @@ go.work.sum
 *.jsonl
 cookies*.json
 .env.*
+.envrc
 x-oauth2-token.json
 
 # macOS
