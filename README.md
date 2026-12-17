@@ -7,7 +7,7 @@
 `xscrub` is a small command-line tool that scrubs your X (formerly Twitter) history: your posts, replies, reposts and likes. It works from your X data archive, so it reaches everything you've ever posted, not just the last few thousand items the X timeline still shows.
 
 > [!WARNING]
-> `xscrub` is in early development and hasn't been tested much against the real X yet. **Deleting is permanent.** Always start with `-dry-run` and then `-limit 5`.
+> `xscrub` is in early development. Deleting posts, replies and reposts in web mode (`xscrub purge -mode web`) has been tested end to end against the real X; removing likes (`xscrub unlike`) and api mode have not been tested much yet. **Deleting is permanent.** Always start with `-dry-run` and then `-limit 5`.
 
 ---
 
@@ -138,6 +138,22 @@ You need **Go 1.27 or newer**.
 > These cookies give **full access to your X account**. Never share them, commit them or paste them anywhere else. When you're done, log out of x.com in that browser; this makes the cookies stop working.
 
 These variables last only as long as the terminal window. If you open a new window, set them again.
+
+**Optional: keep them in a file for long runs.** Removing tens of thousands of likes can take most of a day, across several terminal windows. With [direnv](https://direnv.net/), create a file named `.envrc` in the folder you run `xscrub` from and paste the values between the quotes:
+
+```sh
+export XSCRUB_AUTH_TOKEN=''
+export XSCRUB_CT0=''
+```
+
+Then make it readable only by you and load it:
+
+```sh
+chmod 600 .envrc
+direnv allow
+```
+
+Without direnv, run `source .envrc` in each new terminal window instead. Never put this file in a git repository or a synced folder, and clear the values when you're done.
 
 ---
 
@@ -330,7 +346,7 @@ The same second pass works in web mode if anything is left after an `auto` run.
 3. Clean up your credentials:
    - **Web mode:** log out of x.com in the browser you copied the cookies from.
    - **API mode:** run `xscrub logout`, which revokes the sign-in and deletes the saved token, then delete the app in the developer console.
-   - Close the terminal, which clears the environment variables.
+   - Close the terminal, which clears the environment variables. If you kept them in an `.envrc` file, delete it or clear the values.
 4. You can delete `xscrub-state.jsonl` once you're happy with the result. **Keep your archive zip** if you want a record of what you posted.
 
 ---
@@ -385,6 +401,9 @@ Run `xscrub <command> -h` to see every flag.
 **"missing environment variables"**
 : The variables from Step 4 aren't set in this terminal window. Set them again.
 
+**"Operation not permitted" when reading the archive (macOS)**
+: macOS stops apps from reading your Downloads, Desktop and Documents folders until you allow it. Either move the zip somewhere else, for example `~/xscrub/`, using Finder, or open **System Settings → Privacy & Security → Files and Folders** and allow your terminal app to access the folder, then quit and reopen the terminal.
+
 **"x.com rejected the session (HTTP 401/403)"**
 : Your cookies have expired, or you logged out. Copy fresh `auth_token` and `ct0` values (Step 4a) and run the command again; it resumes where it stopped.
 
@@ -433,6 +452,8 @@ Web mode automates x.com's website on your behalf. This may break X's Terms of S
 ```
 
 This runs `go mod tidy`, then build, vet, tests with the race detector, the tests again in FIPS 140-only mode, the formatting check and `golangci-lint`. It needs [golangci-lint](https://golangci-lint.run/) v2. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and releases are cut automatically from them.
+
+To test against a real account from a clone of this repository, put your archive in `.archives/` and your web-mode cookies in `.envrc` (see Step 4a). Both are gitignored, as are progress files (`*.jsonl`), so personal data and credentials can't be committed by accident. Run `go install .` to put your local build on your `PATH` as `xscrub`.
 
 See [AGENTS.md](AGENTS.md) for engineering standards and [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
