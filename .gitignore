@@ -47,3 +47,6 @@ x-oauth2-token.json
 
 # macOS
 .DS_Store
+
+# Local X data archives (personal data)
+.archives/
