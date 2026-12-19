@@ -78,7 +78,7 @@ func terminateLastLine(f *os.File) error {
 	if last[0] == '\n' {
 		return nil
 	}
-	_, err = f.Write([]byte("\n"))
+	_, err = f.WriteString("\n")
 	return err
 }
 

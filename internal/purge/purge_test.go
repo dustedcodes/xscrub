@@ -189,7 +189,7 @@ func TestUnliker(t *testing.T) {
 	}
 	for _, c := range cases {
 		f := &fakeLikes{liked: map[string]bool{"liked": true}, missing: map[string]bool{"deleted": true}}
-		err := Unliker(f, c.mode, 0)(context.Background(), Item{Kind: KindLike, ID: c.id})
+		err := Unliker(f, c.mode, 0)(t.Context(), Item{Kind: KindLike, ID: c.id})
 		if (c.wantErr == nil && err != nil) || (c.wantErr != nil && !errors.Is(err, c.wantErr)) {
 			t.Errorf("%s/%s: err = %v, want %v", c.mode, c.id, err, c.wantErr)
 		}
@@ -303,7 +303,7 @@ func TestRunnerStopsOnFatal(t *testing.T) {
 		State:  memState{},
 		Out:    io.Discard,
 	}
-	_, err := r.Run(context.Background(), []Item{{ID: "1"}, {ID: "2"}})
+	_, err := r.Run(t.Context(), []Item{{ID: "1"}, {ID: "2"}})
 	if !errors.Is(err, ErrFatal) || calls != 1 {
 		t.Errorf("err = %v after %d calls, want fatal after 1", err, calls)
 	}
@@ -317,7 +317,7 @@ func TestRunnerStopsAfterConsecutiveFailures(t *testing.T) {
 		Out:                    io.Discard,
 		MaxConsecutiveFailures: 3,
 	}
-	res, err := r.Run(context.Background(), make([]Item, 10))
+	res, err := r.Run(t.Context(), make([]Item, 10))
 	if err == nil || calls != 3 || res.Failed != 3 {
 		t.Errorf("err = %v, calls = %d, res = %+v; want stop after 3", err, calls, res)
 	}
@@ -359,7 +359,7 @@ func TestRunnerStopsWhenProgressCannotBeWritten(t *testing.T) {
 		State:  memState{},
 		Out:    brokenWriter{},
 	}
-	_, err := r.Run(context.Background(), []Item{{ID: "1"}, {ID: "2"}})
+	_, err := r.Run(t.Context(), []Item{{ID: "1"}, {ID: "2"}})
 	if !errors.Is(err, errBroken) || calls != 1 {
 		t.Errorf("err = %v after %d calls, want broken pipe after 1", err, calls)
 	}
@@ -413,5 +413,82 @@ func TestEstimateFollows(t *testing.T) {
 	}
 	if w := EstimateFollowsWeb(10, DefaultWebLimits); w != EstimatePostsWeb(10, DefaultWebLimits) {
 		t.Errorf("web follows = %+v, want the same pacing as posts", w)
+	}
+}
+
+func TestHumanAndShort(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0:                           "<1m",
+		59 * time.Second:            "<1m",
+		time.Minute:                 "1m",
+		45 * time.Minute:            "45m",
+		time.Hour:                   "1h 00m",
+		3*time.Hour + 5*time.Minute: "3h 05m",
+	} {
+		if got := Human(d); got != want {
+			t.Errorf("Human(%s) = %q, want %q", d, got, want)
+		}
+	}
+	for d, want := range map[time.Duration]string{
+		time.Second:      "1s",
+		15 * time.Minute: "15m",
+		time.Hour:        "1h",
+	} {
+		if got := short(d); got != want {
+			t.Errorf("short(%s) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestSelectLimit(t *testing.T) {
+	items := []Item{{Kind: KindPost, ID: "1"}, {Kind: KindPost, ID: "2"}, {Kind: KindPost, ID: "3"}}
+	if got := Select(items, nil, nil, 2); len(got) != 2 || got[1].ID != "2" {
+		t.Errorf("Select limit 2 = %+v", got)
+	}
+}
+
+type failingRecorder struct{ err error }
+
+func (f failingRecorder) Record(string, string) error { return f.err }
+
+func TestRunnerStateErrorsAndCanceledContext(t *testing.T) {
+	// Canceled context before first item executes no actions.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	called := false
+	r := &Runner{
+		Action: func(context.Context, Item) error { called = true; return nil },
+		State:  memState{},
+		Out:    io.Discard,
+	}
+	if _, err := r.Run(ctx, []Item{{Kind: KindPost, ID: "1"}}); !errors.Is(err, context.Canceled) || called {
+		t.Errorf("canceled run: err = %v, called = %v", err, called)
+	}
+
+	// Recording failure stops immediately on both removed and gone paths.
+	saveErr := errors.New("disk full")
+	for _, actErr := range []error{nil, ErrGone} {
+		r := &Runner{
+			Action: func(context.Context, Item) error { return actErr },
+			State:  failingRecorder{err: saveErr},
+			Out:    io.Discard,
+		}
+		if _, err := r.Run(t.Context(), []Item{{Kind: KindPost, ID: "1"}}); !errors.Is(err, saveErr) {
+			t.Errorf("actErr=%v: err = %v, want %v", actErr, err, saveErr)
+		}
+	}
+
+	// RateLimitError.Error formats the reset time.
+	if msg := (&RateLimitError{Reset: time.Unix(0, 0).UTC()}).Error(); !strings.Contains(msg, "rate limited until") {
+		t.Errorf("RateLimitError.Error() = %q", msg)
+	}
+}
+
+func TestPrintCountsAndEstimatesErrors(t *testing.T) {
+	if err := PrintCounts(brokenWriter{}, []Item{{Kind: KindPost, ID: "1"}}, PostKinds); !errors.Is(err, errBroken) {
+		t.Errorf("PrintCounts err = %v, want %v", err, errBroken)
+	}
+	if err := PrintEstimates(brokenWriter{}, EstimatePostsAPI(1, DefaultPricing)); !errors.Is(err, errBroken) {
+		t.Errorf("PrintEstimates err = %v, want %v", err, errBroken)
 	}
 }

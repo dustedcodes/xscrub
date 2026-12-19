@@ -34,7 +34,7 @@ func newRequest(t *testing.T) *http.Request {
 func TestDo(t *testing.T) {
 	var closed bool
 	c := &http.Client{Transport: fakeTransport{&http.Response{
-		StatusCode: 418,
+		StatusCode: http.StatusTeapot,
 		Header:     http.Header{"X-Test": {"1"}},
 		Body:       body{Reader: strings.NewReader("0123456789"), closed: &closed},
 	}}}
@@ -76,7 +76,7 @@ func TestResetTime(t *testing.T) {
 	} {
 		h := http.Header{}
 		if header != "" {
-			h.Set("x-rate-limit-reset", header)
+			h.Set("X-Rate-Limit-Reset", header)
 		}
 		if got := ResetTime(h, now, time.Minute); !got.Equal(want) {
 			t.Errorf("ResetTime(%q) = %v, want %v", header, got, want)

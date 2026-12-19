@@ -79,7 +79,7 @@ Record every package here with its purpose and the invariants that must not regr
 |---|---|---|
 | `.` (`main`) | CLI: flag parsing, commands, confirmation prompt, credential selection, token file storage | Destructive commands print the plan and require typing the verb (`delete`/`unlike`/`unfollow`) unless `-yes`; `-dry-run` never contacts X or creates the progress file. Credentials come only from the environment or the 0600 token file, never from flags (shell history). Credentials, including the OAuth 2.0 scopes a command needs (`follows.write` for `unfollow`), are checked before the confirmation prompt. The OAuth 2.0 token is written atomically (temp file + rename) with mode 0600. The browser opener only accepts `https` URLs. |
 | `internal/archive` | Reads posts and likes from an X data archive (`.zip` or extracted folder) | Never panics on malformed archive files (fuzzed: `FuzzLoad`). IDs are de-duplicated across `-partN` files and sorted newest first. Reads only `data/tweets*.js` / `data/like*.js`. |
-| `internal/purge` | Item model, cost and time estimates, the resumable runner, the like-then-unlike workaround | An item is recorded as done only after its final request succeeds, so every action is safe to retry (including after a rate limit between re-like and unlike). Non-fatal per-item failures are not recorded, so reruns retry them. `ErrFatal` stops the run immediately. Rate limits are waited out, never treated as failures. `purge` never selects likes or follows; `unlike` only selects likes; `unfollow` only selects follows from the `-users` file. |
+| `internal/purge` | Item model, cost and time estimates, the resumable runner, the like-then-unlike workaround | An item is recorded as done only after its final request succeeds, so every action is safe to retry (including after a rate limit between re-like and unlike). Non-fatal per-item failures are not recorded, so reruns retry them. `ErrFatal` stops the run immediately. Rate limits are waited out, never treated as failures. `purge` never selects likes or follows; `unlike` only selects likes; `unfollow` only selects follows from the `-users` file. Kind parsing never panics (fuzzed: `FuzzParseKinds`). |
 | `internal/userlist` | Reads the accounts to unfollow from a text file (`@handle`, profile URL, `id:<user ID>`) | Never panics on malformed input (fuzzed: `FuzzParse`). Input is capped at `MaxFileSize`. Every returned user has exactly one of a validated numeric ID or a lower-case handle of `[A-Za-z0-9_]{1,20}`. Bare numbers are rejected as ambiguous. Only x.com/twitter.com profile URLs are accepted. Errors name the line number but never echo its contents. |
 | `internal/state` | Append-only JSON Lines progress file | Files are created 0600. A line cut short by a crash is skipped (the item is retried), and the next entry always starts on a new line. Never panics on a corrupt file (fuzzed: `FuzzRead`). |
 | `internal/xapi` | Official X API v2 client; OAuth 2.0 (PKCE login, refresh) and OAuth 1.0a signing | Spend is counted only for 2xx responses. A 401 triggers at most one token refresh and retry. A looked-up user ID is validated as numeric before it is put in a URL path. Refreshed tokens are saved before use (X rotates refresh tokens). The login callback only listens on loopback, compares `state` in constant time and checks it before anything else. Only auth/billing problems are fatal; a 403 about one post is not. OAuth 1.0a returns an error instead of panicking under `GODEBUG=fips140=only`. Response classification never panics (fuzzed: `FuzzClassify`). |
@@ -95,8 +95,8 @@ Record every package here with its purpose and the invariants that must not regr
 - **Logging**: Use `log/slog` with structured attributes (enforced by `sloglint`); never `fmt.Print*` or the `log` package in production code.
   - *xscrub*: the CLI has no logging. User-facing output (plans, prompts, progress, results) is written to the command's `stdout`/`stderr` writers through `internal/out`, whose sticky error must be returned, never dropped.
 - **Linter**: `golangci-lint` **v2** configured via `.golangci.yml` (`version: "2"`).
-  - Enabled linters include `gosec` (audit mode), `govet` (all except `fieldalignment`), `errcheck` (`check-type-assertions` + `check-blank`), `errorlint`, `forcetypeassert`, `modernize`, `gocritic`, `revive`, `sloglint`, `spancheck`, `thelper`, `nolintlint`.
-  - Formatters: `gofumpt` and `goimports` via `golangci-lint fmt`.
+  - Enabled linters include `gosec` (audit mode), `govet` (all except `fieldalignment`), `errcheck` (`check-type-assertions` + `check-blank`), `errorlint`, `forcetypeassert`, `depguard` (stdlib-only allowlist), `forbidigo` (bans `fmt.Print*` and `log.*` in production code), `noctx`, `contextcheck`, `canonicalheader`, `bidichk`, `asciicheck`, `modernize`, `gocritic`, `revive`, `sloglint`, `spancheck`, `thelper`, `tparallel`, `usetesting`, `usestdlibvars`, `nolintlint`.
+  - Formatters: `gofumpt` and `goimports` via `golangci-lint fmt` (or `./build.sh fmt`).
   - Any `//nolint` directive must have no space before `nolint`, name the exact linter(s), and include a justification (e.g. `//nolint:gosec // reason`). Fix the code rather than suppressing where possible.
 - **Errors**: Wrap with `fmt.Errorf("...: %w", err)` and branch with `errors.Is`/`errors.As`, never by matching error strings.
 - **Concurrency**: HTTP handlers/middleware, `slog.Handler` implementations, and constructed long-lived types must be goroutine-safe and verified under `go test -race`. Treat constructed values as immutable; any state that must change at runtime is guarded by a mutex and exposed only through lock-safe accessors. Every goroutine must have a clear owner and shutdown path (`context.Context` cancellation).
@@ -129,20 +129,33 @@ Run the full check suite before concluding any code change:
 Which executes:
 ```bash
 go mod tidy
+go mod verify
 go build ./...
 go vet ./...
-go test -race -count=1 ./...
-GODEBUG=fips140=only go test -count=1 ./...
+go test -race -count=1 -timeout 60s -cover ./...
+GODEBUG=fips140=only go test -count=1 -timeout 60s ./...
 golangci-lint fmt --diff
 golangci-lint run ./...
+govulncheck ./... # when installed
 ```
+
+Additional harness commands in `./build.sh`:
+- `./build.sh fuzz [duration]` — auto-discovers and runs every `Fuzz*` target across all packages (default `2s` each).
+- `./build.sh cover` — runs tests with `-race` and prints a per-function coverage breakdown.
+- `./build.sh cross` — verifies cross-compilation for `linux/amd64`, `darwin/arm64`, and `windows/amd64`.
+- `./build.sh fmt` — formats all Go files in place with `golangci-lint fmt`.
+- `./build.sh hooks` — installs the Cocogitto `commit-msg` hook (`cog install-hook commit-msg`).
+- `./build.sh all` — runs `check`, `cross`, and `fuzz`.
 
 Testing expectations:
 - **Every package must have tests** covering happy paths, error/malformed inputs, security boundaries (spoofing, tampering, open redirect, path traversal, oversized input, nil inputs), and concurrency where applicable.
-- **Test helpers must call `t.Helper()`**.
+- **Executable repository invariants** (`invariants_test.go`): `go test ./...` automatically verifies stdlib-only `go.mod`, test coverage presence for every package, `AGENTS.md` package and `Fuzz*` target sync, `.gitignore` personal-data protections, and SHA-pinned GitHub Actions.
+- **Sandbox-safe tests (no loopback TCP sockets)**: HTTP client and OAuth login tests use in-memory `http.RoundTripper` (`httptest.ResponseRecorder`) and `net.Pipe()` listeners instead of `httptest.NewServer`, so the entire suite passes identically in network-isolated agent sandboxes and CI.
+- **Personal local data**: Never read, print, modify, or commit personal local files that may sit in `.archives/`, `.envrc`, `*.jsonl`, `cookies*.json`, or `x-oauth2-token.json`.
+- **Test helpers must call `t.Helper()`** and tests must use `t.Context()` (enforced by `thelper` and `usetesting`).
 - **Deterministic time**: Use `testing/synctest` for time-dependent code instead of injecting clocks or sleeping.
 - **Known-answer tests**: Pin cryptographic constructions and wire formats with known-answer test vectors (RFC vectors where available).
-- **Fuzz testing**: Parsers, decoders, and cryptographic verification paths must have native `Fuzz*` targets. Run modified targets with `go test -fuzz=<Target> -fuzztime=2s <pkg>`.
+- **Fuzz testing**: Parsers, decoders, and cryptographic verification paths must have native `Fuzz*` targets. Run all targets with `./build.sh fuzz` (or a single target with `go test -run='^$' -fuzz='^<Target>$' -fuzztime=2s <pkg>`).
 - **FIPS 140-only mode**: The module must keep passing `GODEBUG=fips140=only go test ./...` (use FIPS-approved constructions such as `cipher.NewGCMWithRandomNonce` and HMAC keys of at least 112 bits). This only enforces standard-library cryptography; algorithms from `golang.org/x/crypto` (e.g. Argon2id) are not FIPS-approved even when tests pass. Only drop this step if a required dependency makes it impossible, and document why here.
   - *xscrub exception*: OAuth 1.0a (`internal/xapi/oauth1.go`) can only sign with HMAC-SHA1, the one method the protocol and X support. Under `GODEBUG=fips140=only` it returns an error pointing the user to `xscrub login` (OAuth 2.0) instead of panicking, and its tests assert that error. Everything else runs unchanged in FIPS 140-only mode.
 
@@ -186,6 +199,6 @@ Release rules:
   - Keep top-level `permissions: contents: read` and `persist-credentials: false` on all read-only jobs; grant `contents: write` only on the `release` job.
   - **SHA-pin all GitHub Actions** to exact commit SHAs with trailing version comments (e.g. `# v7`, `# v4.2.0`) so Dependabot can update them safely. Never reference actions by tag or branch alone.
   - Pin `golangci-lint-action` to an explicit minor version (avoid `version: latest`), and keep it in step with the version used locally.
-  - Maintain the `Build & Test` (`-race`, plus a `GODEBUG=fips140=only` step), `Lint & Format`, `Vulnerability Check` (`govulncheck`), `Commit Conventions` (PRs), and `Release` (default-branch pushes) jobs.
+  - Maintain the `Build & Test` (`go mod tidy -diff`, cross-compile check, `-race` + coverage summary, plus a `GODEBUG=fips140=only` step), `Lint & Format` (`golangci-lint`, `fmt --diff`, `shellcheck build.sh`), `Fuzz Smoke Test` (`./build.sh fuzz`), `Vulnerability Check` (`govulncheck`), `Commit Conventions` (PRs), and `Release` (default-branch pushes) jobs.
   - Never interpolate untrusted event data (`github.event.*` titles, bodies, branch names) directly into `run:` scripts; pass it through `env:` instead.
 - **Dependabot** (`.github/dependabot.yml`): Keep weekly updates active for both `gomod` and `github-actions`.

@@ -23,12 +23,18 @@ const loginSuccessPage = `<!doctype html><meta charset="utf-8"><title>xscrub</ti
 // local server on the redirect URL, has open show X's consent page in the
 // browser (or prints the URL when open is nil), and waits for X to redirect
 // back with a code, which it exchanges for a token.
-func Login(ctx context.Context, cfg OAuth2Config, open func(string) error, w io.Writer) (tok *Token, err error) {
+func Login(ctx context.Context, cfg OAuth2Config, open func(string) error, w io.Writer) (*Token, error) {
+	return login(ctx, cfg, open, w, listen)
+}
+
+func login(ctx context.Context, cfg OAuth2Config, open func(string) error, w io.Writer,
+	listenFn func(context.Context, *url.URL) ([]net.Listener, error),
+) (tok *Token, err error) {
 	ru, err := url.Parse(cfg.RedirectURL)
 	if err != nil || ru.Scheme != "http" || ru.Port() == "" || !isLoopback(ru.Hostname()) {
 		return nil, fmt.Errorf("redirect URL %q must look like http://127.0.0.1:8765/callback", cfg.RedirectURL)
 	}
-	listeners, err := listen(ru)
+	listeners, err := listenFn(ctx, ru)
 	if err != nil {
 		return nil, err
 	}
@@ -118,15 +124,16 @@ func Login(ctx context.Context, cfg OAuth2Config, open func(string) error, w io.
 
 // listen opens the loopback listeners for the redirect URL. For "localhost"
 // it listens on both IPv4 and IPv6, since browsers may resolve either.
-func listen(ru *url.URL) ([]net.Listener, error) {
+func listen(ctx context.Context, ru *url.URL) ([]net.Listener, error) {
 	hosts := []string{ru.Hostname()}
 	if ru.Hostname() == "localhost" {
 		hosts = []string{"127.0.0.1", "::1"}
 	}
+	var lc net.ListenConfig
 	var listeners []net.Listener
 	var listenErr error
 	for _, h := range hosts {
-		ln, err := net.Listen("tcp", net.JoinHostPort(h, ru.Port()))
+		ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort(h, ru.Port()))
 		if err != nil {
 			listenErr = err
 			continue

@@ -220,5 +220,5 @@ func openBrowser(target string) error {
 	default:
 		name, args = "xdg-open", []string{target}
 	}
-	return exec.Command(name, args...).Start() //nolint:gosec // G204: a fixed opener command; the argument is a validated https URL.
+	return exec.Command(name, args...).Start() //nolint:gosec,noctx // G204: fixed opener command with a validated https URL; browser process is intentionally detached from the login context.
 }

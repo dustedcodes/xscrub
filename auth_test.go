@@ -73,3 +73,55 @@ func TestLoginRequiresClientID(t *testing.T) {
 		t.Errorf("err = %v, want missing Client ID", err)
 	}
 }
+
+func TestOpenBrowserRejectsNonHTTPS(t *testing.T) {
+	for _, target := range []string{
+		"",
+		"http://x.com/i/oauth2/authorize",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"://malformed",
+		"-a",
+	} {
+		if err := openBrowser(target); err == nil {
+			t.Errorf("openBrowser(%q): expected error for non-https URL", target)
+		}
+	}
+}
+
+func TestAPIClientOAuth1FallbackAndCorruptToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.json")
+	t.Setenv("XSCRUB_TOKEN_FILE", path)
+	t.Setenv("XSCRUB_API_KEY", "ck")
+	t.Setenv("XSCRUB_API_SECRET", "cs")
+	t.Setenv("XSCRUB_ACCESS_TOKEN", "at")
+	t.Setenv("XSCRUB_ACCESS_SECRET", "as")
+
+	var buf bytes.Buffer
+	c, err := newAPIClient(purge.DefaultPricing, out.New(&buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.Auth.(xapi.Credentials); !ok || !strings.Contains(buf.String(), "OAuth 1.0a") {
+		t.Errorf("auth = %T, output %q; want OAuth 1.0a", c.Auth, buf.String())
+	}
+
+	// Corrupt token file must return an error instead of silently falling back to OAuth 1.0a.
+	if err := os.WriteFile(path, []byte(`{"access_token":""}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newAPIClient(purge.DefaultPricing, out.New(&buf)); err == nil || !strings.Contains(err.Error(), "not a valid xscrub token file") {
+		t.Errorf("corrupt token: err = %v, want invalid token file error", err)
+	}
+}
+
+func TestLogoutCorruptToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XSCRUB_TOKEN_FILE", path)
+	if _, err := runCmd(t, "logout"); err == nil {
+		t.Error("expected error for corrupt token file")
+	}
+}

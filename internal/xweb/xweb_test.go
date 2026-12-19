@@ -1,7 +1,6 @@
 package xweb
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +11,30 @@ import (
 	"github.com/dustedcodes/xscrub/internal/userlist"
 )
 
+// handlerTransport invokes an http.Handler in memory so tests never open TCP
+// sockets and pass identically in network-isolated sandboxes.
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	req := r.Clone(r.Context())
+	if req.Body == nil {
+		req.Body = http.NoBody
+	}
+	req.RequestURI = req.URL.RequestURI()
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+func newHandlerClient(h http.HandlerFunc) *http.Client {
+	return &http.Client{Transport: handlerTransport{h: h}}
+}
+
 const fakeBearer = "AAAAAAAAAAAAAAAAAAAAAfakefakefakefakefakefakefakefake%3Dfake"
 
 const fakeBundle = `e.exports={queryId:"del123",operationName:"DeleteTweet",operationType:"mutation"};
@@ -21,23 +44,26 @@ e.exports={queryId:"other",operationName:"CreateTweet",operationType:"mutation"}
 const t="` + fakeBearer + `";`
 
 func TestDiscover(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const baseURL = "https://x.test.invalid"
+	httpc := newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
 			if r.Header.Get("Cookie") != "auth_token=a; ct0=c" {
 				t.Errorf("home page fetched without session cookie")
 			}
-			w.Write([]byte(`<script src="` + srv.URL + `/responsive-web/client-web/main.abc123.js"></script>`))
+			w.Write([]byte(`<script src="https://abs.twimg.com/responsive-web/client-web/main.abc123.js"></script>`))
 		case "/responsive-web/client-web/main.abc123.js":
+			// Security invariant: session cookies must never be sent to the script bundle.
+			if got := r.Header.Get("Cookie"); got != "" {
+				t.Errorf("script bundle request leaked Cookie header %q", got)
+			}
 			w.Write([]byte(fakeBundle))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
-	cfg, err := Discover(context.Background(), srv.Client(), srv.URL, Session{"a", "c"},
+	cfg, err := Discover(t.Context(), httpc, baseURL, Session{"a", "c"},
 		OpDeleteTweet, OpFavoriteTweet, OpUnfavoriteTweet)
 	if err != nil {
 		t.Fatal(err)
@@ -52,13 +78,13 @@ func TestDiscover(t *testing.T) {
 		}
 	}
 
-	if _, err := Discover(context.Background(), srv.Client(), srv.URL, Session{"a", "c"}, "Missing"); err == nil {
+	if _, err := Discover(t.Context(), httpc, baseURL, Session{"a", "c"}, "Missing"); err == nil {
 		t.Error("expected error for an operation that isn't in the bundle")
 	}
 }
 
 func TestClient(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpc := newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Csrf-Token") != "c" || r.Header.Get("Authorization") != "Bearer "+fakeBearer {
 			t.Errorf("missing auth headers on %s", r.URL.Path)
 		}
@@ -90,12 +116,12 @@ func TestClient(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
+	})
 
 	c := New(Session{"a", "c"}, ParseBundle(fakeBundle))
-	c.BaseURL = srv.URL
-	ctx := context.Background()
+	c.BaseURL = "https://x.test.invalid"
+	c.HTTP = httpc
+	ctx := t.Context()
 
 	check := func(name string, err, want error) {
 		t.Helper()
@@ -120,11 +146,10 @@ func TestClient(t *testing.T) {
 }
 
 func TestDiscoverRejectsForeignScriptHost(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	httpc := newHandlerClient(func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte(`<script src="https://evil.example/responsive-web/client-web/main.abc.js"></script>`))
-	}))
-	defer srv.Close()
-	if _, err := Discover(context.Background(), srv.Client(), srv.URL, Session{"a", "c"}, OpDeleteTweet); err == nil {
+	})
+	if _, err := Discover(t.Context(), httpc, "https://x.test.invalid", Session{"a", "c"}, OpDeleteTweet); err == nil {
 		t.Fatal("expected error for a bundle on another host")
 	}
 }
@@ -166,7 +191,7 @@ func FuzzClassify(f *testing.F) {
 }
 
 func TestUnfollow(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpc := newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/i/api/1.1/friendships/destroy.json" {
 			http.NotFound(w, r)
 			return
@@ -201,13 +226,13 @@ func TestUnfollow(t *testing.T) {
 		case "broken":
 			w.WriteHeader(http.StatusInternalServerError)
 		}
-	}))
-	defer srv.Close()
+	})
 
 	// No GraphQL query IDs are needed, only the bearer.
 	c := New(Session{"a", "c"}, Config{Bearer: fakeBearer})
-	c.BaseURL = srv.URL
-	ctx := context.Background()
+	c.BaseURL = "https://x.test.invalid"
+	c.HTTP = httpc
+	ctx := t.Context()
 
 	check := func(u userlist.User, want error) {
 		t.Helper()
@@ -236,7 +261,7 @@ func TestUnfollow(t *testing.T) {
 
 	// A 404 without a "user not found" code means the endpoint is gone: stop,
 	// rather than record every account as already unfollowed.
-	c.BaseURL = srv.URL + "/moved"
+	c.BaseURL = "https://x.test.invalid/moved"
 	check(userlist.User{Handle: "jack"}, purge.ErrFatal)
 
 	c.Config.Bearer = ""
@@ -260,4 +285,75 @@ func FuzzClassifyUnfollow(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestDiscoverErrorsAndSameHost(t *testing.T) {
+	const baseURL = "https://x.test.invalid"
+
+	// Same-host legacy bundle still must not receive session cookies.
+	sameHost := newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Write([]byte(`<script src="https://x.test.invalid/responsive-web/client-web-legacy/main.z9.js"></script>`))
+		case "/responsive-web/client-web-legacy/main.z9.js":
+			if got := r.Header.Get("Cookie"); got != "" {
+				t.Errorf("same-host bundle leaked Cookie %q", got)
+			}
+			w.Write([]byte(fakeBundle))
+		}
+	})
+	if cfg, err := Discover(t.Context(), sameHost, baseURL, Session{"a", "c"}, OpDeleteTweet); err != nil || cfg.Bearer != fakeBearer {
+		t.Errorf("same-host legacy discover: cfg=%+v, err=%v", cfg, err)
+	}
+
+	// Non-200 home page, missing script tag, and missing bearer fail cleanly.
+	for name, h := range map[string]http.HandlerFunc{
+		"home 500":      func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
+		"no script tag": func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`<html></html>`)) },
+		"bundle 404": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				w.Write([]byte(`<script src="https://abs.twimg.com/responsive-web/client-web/main.1.js"></script>`))
+				return
+			}
+			http.NotFound(w, r)
+		},
+		"missing bearer": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				w.Write([]byte(`<script src="https://abs.twimg.com/responsive-web/client-web/main.1.js"></script>`))
+				return
+			}
+			w.Write([]byte(`e.exports={queryId:"del123",operationName:"DeleteTweet"}`))
+		},
+	} {
+		if _, err := Discover(t.Context(), newHandlerClient(h), baseURL, Session{"a", "c"}, OpDeleteTweet); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestClientMissingQueryIDAndClassifyEdgeCases(t *testing.T) {
+	c := New(Session{"a", "c"}, Config{Bearer: fakeBearer, QueryIDs: map[string]string{}})
+	if err := c.DeletePost(t.Context(), "1"); !errors.Is(err, purge.ErrFatal) {
+		t.Errorf("missing query ID: err = %v, want fatal", err)
+	}
+
+	var rl *purge.RateLimitError
+	if err := classify(OpDeleteTweet, http.StatusOK, http.Header{}, []byte(`{"errors":[{"code":88,"message":"Rate limit"}]}`)); !errors.As(err, &rl) {
+		t.Errorf("code 88: err = %v, want rate limit", err)
+	}
+	if err := classify(OpDeleteTweet, http.StatusInternalServerError, http.Header{}, []byte("err")); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("500: err = %v, want non-fatal", err)
+	}
+	if err := classify(OpDeleteTweet, http.StatusOK, http.Header{}, []byte(`{"errors":[{"code":999,"message":"weird"}]}`)); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("unknown code: err = %v, want non-fatal", err)
+	}
+	if err := classifyUnfollow(http.StatusOK, http.Header{}, []byte(`{"errors":[{"code":34,"message":"not found"}]}`)); !errors.Is(err, purge.ErrGone) {
+		t.Errorf("unfollow code 34: err = %v, want ErrGone", err)
+	}
+	if err := classifyUnfollow(http.StatusOK, http.Header{}, []byte(`{"errors":[{"code":88,"message":"limit"}]}`)); !errors.As(err, &rl) {
+		t.Errorf("unfollow code 88: err = %v, want rate limit", err)
+	}
+	if err := classifyUnfollow(http.StatusOK, http.Header{}, []byte(`{"errors":[{"code":999,"message":"weird"}]}`)); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("unfollow unknown code: err = %v, want non-fatal", err)
+	}
 }

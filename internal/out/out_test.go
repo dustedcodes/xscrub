@@ -9,10 +9,13 @@ import (
 func TestWriter(t *testing.T) {
 	var buf bytes.Buffer
 	w := New(&buf)
+	if n, err := w.Write([]byte("0:")); err != nil || n != 2 {
+		t.Fatalf("Write = %d, %v", n, err)
+	}
 	w.Printf("%d-%s", 1, "a")
 	w.Print(" b")
 	w.Println(" c")
-	if got := buf.String(); got != "1-a b c\n" || w.Err() != nil {
+	if got := buf.String(); got != "0:1-a b c\n" || w.Err() != nil {
 		t.Errorf("got %q, err %v", got, w.Err())
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,7 +50,7 @@ func TestSignatureMatchesXDocs(t *testing.T) {
 }
 
 func TestOAuth1Authorize(t *testing.T) {
-	req := httptest.NewRequest(http.MethodDelete, "https://api.x.com/2/tweets/1?x=y", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "https://api.x.com/2/tweets/1?x=y", nil)
 	err := Credentials{"ck", "cs", "at", "as"}.Authorize(t.Context(), req)
 	if fips140.Enforced() {
 		if !errors.Is(err, purge.ErrFatal) || !errors.Is(err, errOAuth1FIPS) {
@@ -77,17 +78,40 @@ func (b bearer) Authorize(_ context.Context, req *http.Request) error {
 	return nil
 }
 
+// handlerTransport invokes an http.Handler in memory so tests never open TCP
+// sockets and pass identically in network-isolated sandboxes.
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	req := r.Clone(r.Context())
+	if req.Body == nil {
+		req.Body = http.NoBody
+	}
+	req.RequestURI = req.URL.RequestURI()
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, req)
+	resp := rec.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+func newHandlerClient(h http.HandlerFunc) *http.Client {
+	return &http.Client{Transport: handlerTransport{h: h}}
+}
+
 func newTestClient(t *testing.T, h http.HandlerFunc) *Client {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := New(bearer("test"), Prices{Delete: 0.01, Like: 0.015, UserRead: 0.01})
+	c.BaseURL = "https://api.test.invalid"
+	c.HTTP = newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test" {
 			t.Errorf("missing Authorization header on %s", r.URL.Path)
 		}
 		h(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	c := New(bearer("test"), Prices{Delete: 0.01, Like: 0.015, UserRead: 0.01})
-	c.BaseURL = srv.URL
+	})
 	return c
 }
 
@@ -101,7 +125,7 @@ func TestDeletePost(t *testing.T) {
 		case "/2/tweets/3":
 			w.Write([]byte(`{"errors":[{"type":"https://api.x.com/2/problems/resource-not-found","title":"Not Found Error"}]}`))
 		case "/2/tweets/4":
-			w.Header().Set("x-rate-limit-reset", "2000000000")
+			w.Header().Set("X-Rate-Limit-Reset", "2000000000")
 			w.WriteHeader(http.StatusTooManyRequests)
 		case "/2/tweets/5":
 			w.WriteHeader(http.StatusPaymentRequired)
@@ -113,7 +137,7 @@ func TestDeletePost(t *testing.T) {
 			w.Write([]byte(`{"detail":"You are not allowed to delete this Tweet."}`))
 		}
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if err := c.DeletePost(ctx, "1"); err != nil {
 		t.Errorf("delete 1: %v", err)
@@ -160,7 +184,7 @@ func TestLikeAndUnlike(t *testing.T) {
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 		}
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if err := c.Like(ctx, "5"); err != nil {
 		t.Errorf("like 5: %v", err)
@@ -212,7 +236,7 @@ func TestUnfollow(t *testing.T) {
 			w.WriteHeader(http.StatusTeapot)
 		}
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if err := c.Unfollow(ctx, userlist.User{Handle: "jack"}); err != nil {
 		t.Errorf("unfollow @jack: %v", err)
@@ -258,4 +282,59 @@ func FuzzClassify(f *testing.F) {
 			t.Fatalf("HTTP %d classified as success", status)
 		}
 	})
+}
+
+func TestClientConcurrentUserIDAndSpent(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2/users/me":
+			w.Write([]byte(`{"data":{"id":"42"}}`))
+		default:
+			w.Write([]byte(`{"data":{"deleted":true}}`))
+		}
+	})
+
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			if _, err := c.UserID(t.Context()); err != nil {
+				t.Errorf("UserID: %v", err)
+			}
+			if err := c.DeletePost(t.Context(), "1"); err != nil {
+				t.Errorf("DeletePost(%d): %v", i, err)
+			}
+			_ = c.Spent()
+		})
+	}
+	wg.Wait()
+	if c.Spent() < 16*0.01 {
+		t.Errorf("spent = %v, want at least %v", c.Spent(), 16*0.01)
+	}
+}
+
+func TestClientUnexpectedResponses(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2/users/me":
+			w.Write([]byte(`{"data":{}}`))
+		case "/2/tweets/unauth":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/2/tweets/servererr":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/2/tweets/apierr":
+			w.Write([]byte(`{"errors":[{"type":"other","title":"Bad","detail":"nope"}]}`))
+		}
+	})
+	if _, err := c.UserID(t.Context()); !errors.Is(err, purge.ErrFatal) {
+		t.Errorf("empty /2/users/me: err = %v, want fatal", err)
+	}
+	if err := c.DeletePost(t.Context(), "unauth"); !errors.Is(err, purge.ErrFatal) {
+		t.Errorf("401: err = %v, want fatal", err)
+	}
+	if err := c.DeletePost(t.Context(), "servererr"); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("500: err = %v, want non-fatal error", err)
+	}
+	if err := c.DeletePost(t.Context(), "apierr"); err == nil || errors.Is(err, purge.ErrFatal) {
+		t.Errorf("api error: err = %v, want non-fatal error", err)
+	}
 }

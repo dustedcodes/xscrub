@@ -497,7 +497,7 @@ Web mode automates x.com's website on your behalf. This may break X's Terms of S
 ./build.sh
 ```
 
-This runs `go mod tidy`, then build, vet, tests with the race detector, the tests again in FIPS 140-only mode, the formatting check and `golangci-lint`. It needs [golangci-lint](https://golangci-lint.run/) v2. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and releases are cut automatically from them.
+This runs `go mod tidy` and `go mod verify`, then build, vet, tests with the race detector and coverage, the tests again in FIPS 140-only mode, the formatting check, `golangci-lint`, and `govulncheck` (when installed). Useful subcommands: `./build.sh fuzz` (fuzz smoke tests across all packages), `./build.sh cover` (per-function coverage), `./build.sh cross` (Linux/macOS/Windows compile check), `./build.sh fmt`, and `./build.sh hooks` (installs the Cocogitto commit-msg hook). It needs [golangci-lint](https://golangci-lint.run/) v2. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and releases are cut automatically from them.
 
 To test against a real account from a clone of this repository, put your archive in `.archives/` and your web-mode cookies in `.envrc` (see Step 4a). Both are gitignored, as are progress files (`*.jsonl`), so personal data and credentials can't be committed by accident. Run `go install .` to put your local build on your `PATH` as `xscrub`.
 

@@ -29,15 +29,82 @@ func TestCodeChallenge(t *testing.T) {
 	}
 }
 
-func freeRedirectURL(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+// memListener is an in-memory net.Listener backed by net.Pipe so OAuth login
+// tests exercise the real http.Server without opening TCP sockets.
+type memListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+	addr   net.Addr
+}
+
+type dummyAddr string
+
+func (dummyAddr) Network() string  { return "tcp" }
+func (a dummyAddr) String() string { return string(a) }
+
+func newMemListener() *memListener {
+	return &memListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+		addr:   dummyAddr("127.0.0.1:8765"),
 	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return "http://" + addr + "/callback"
+}
+
+func (l *memListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *memListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *memListener) Addr() net.Addr { return l.addr }
+
+func (l *memListener) dialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		client.Close()
+		server.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		client.Close()
+		server.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func (l *memListener) client() *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: l.dialContext}}
+}
+
+func memListenFn(ln *memListener) func(context.Context, *url.URL) ([]net.Listener, error) {
+	return func(context.Context, *url.URL) ([]net.Listener, error) {
+		return []net.Listener{ln}, nil
+	}
+}
+
+func getCallback(ctx context.Context, c *http.Client, target string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	b, rerr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode, string(b), rerr
 }
 
 // fakeX is an OAuth 2.0 token endpoint that issues a1, a2, … and r1, r2, ….
@@ -78,14 +145,15 @@ func (f *fakeX) handler(t *testing.T) http.HandlerFunc {
 
 func TestLogin(t *testing.T) {
 	fx := &fakeX{}
-	tokenSrv := httptest.NewServer(fx.handler(t))
-	defer tokenSrv.Close()
-
-	cfg := NewOAuth2Config("cid", "", freeRedirectURL(t))
-	cfg.TokenURL = tokenSrv.URL
+	ln := newMemListener()
+	cfg := NewOAuth2Config("cid", "", "http://127.0.0.1:8765/callback")
+	cfg.TokenURL = "https://api.test.invalid/2/oauth2/token"
+	cfg.HTTP = newHandlerClient(fx.handler(t))
 
 	// Play the browser: check the consent URL, then follow X's redirect back.
 	var page string
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	open := func(authURL string) error {
 		u, _ := url.Parse(authURL)
 		q := u.Query()
@@ -94,17 +162,19 @@ func TestLogin(t *testing.T) {
 			t.Errorf("unexpected consent URL: %s", authURL)
 		}
 		fx.challenge = q.Get("code_challenge")
-		resp, err := http.Get(q.Get("redirect_uri") + "?code=the-code&state=" + url.QueryEscape(q.Get("state")))
+		status, body, err := getCallback(ctx, ln.client(), q.Get("redirect_uri")+"?code=the-code&state="+url.QueryEscape(q.Get("state")))
 		if err != nil {
+			cancel()
 			return err
 		}
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		page = string(b)
+		if status != http.StatusOK {
+			t.Errorf("callback status = %d, want 200", status)
+		}
+		page = body
 		return nil
 	}
 
-	tok, err := Login(context.Background(), cfg, open, io.Discard)
+	tok, err := login(ctx, cfg, open, io.Discard, memListenFn(ln))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,52 +187,55 @@ func TestLogin(t *testing.T) {
 }
 
 func TestLoginRejectsForeignState(t *testing.T) {
-	cfg := NewOAuth2Config("cid", "", freeRedirectURL(t))
+	ln := newMemListener()
+	cfg := NewOAuth2Config("cid", "", "http://127.0.0.1:8765/callback")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	open := func(authURL string) error {
 		u, _ := url.Parse(authURL)
-		resp, err := http.Get(u.Query().Get("redirect_uri") + "?code=x&state=not-ours")
-		if err == nil {
-			resp.Body.Close()
+		status, _, err := getCallback(ctx, ln.client(), u.Query().Get("redirect_uri")+"?code=x&state=not-ours")
+		if err != nil {
+			cancel()
+			return err
 		}
-		return err
+		if status != http.StatusBadRequest {
+			t.Errorf("foreign state status = %d, want 400", status)
+		}
+		return nil
 	}
-	if _, err := Login(context.Background(), cfg, open, io.Discard); err == nil {
+	if _, err := login(ctx, cfg, open, io.Discard, memListenFn(ln)); err == nil {
 		t.Fatal("expected error for a mismatched state")
 	}
 }
 
 func TestLoginRejectsNonLoopbackRedirect(t *testing.T) {
 	cfg := NewOAuth2Config("cid", "", "https://example.com/callback")
-	if _, err := Login(context.Background(), cfg, nil, io.Discard); err == nil {
+	if _, err := Login(t.Context(), cfg, nil, io.Discard); err == nil {
 		t.Fatal("expected error for a non-loopback redirect")
 	}
 }
 
 func TestOAuth2RefreshesExpiredAndRejectedTokens(t *testing.T) {
 	fx := &fakeX{issued: 0}
-	tokenSrv := httptest.NewServer(fx.handler(t))
-	defer tokenSrv.Close()
-
-	// The API accepts only a2: a1 (from the first refresh) has been revoked.
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer a2" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		io.WriteString(w, `{"data":{"deleted":true}}`)
-	}))
-	defer api.Close()
-
 	cfg := NewOAuth2Config("cid", "", "")
-	cfg.TokenURL = tokenSrv.URL
+	cfg.TokenURL = "https://api.test.invalid/2/oauth2/token"
+	cfg.HTTP = newHandlerClient(fx.handler(t))
 	var saved []*Token
 	auth := NewOAuth2(cfg,
 		&Token{ClientID: "cid", AccessToken: "old", RefreshToken: "r0", Expiry: time.Now().Add(-time.Hour)},
 		func(t *Token) error { saved = append(saved, t); return nil })
 
+	// The API accepts only a2: a1 (from the first refresh) has been revoked.
 	c := New(auth, Prices{Delete: 0.01})
-	c.BaseURL = api.URL
-	if err := c.DeletePost(context.Background(), "1"); err != nil {
+	c.BaseURL = "https://api.test.invalid"
+	c.HTTP = newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer a2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		io.WriteString(w, `{"data":{"deleted":true}}`)
+	})
+	if err := c.DeletePost(t.Context(), "1"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -179,30 +252,27 @@ func TestOAuth2RefreshesExpiredAndRejectedTokens(t *testing.T) {
 
 func TestOAuth2RefreshFailureIsFatal(t *testing.T) {
 	fx := &fakeX{fail: true}
-	tokenSrv := httptest.NewServer(fx.handler(t))
-	defer tokenSrv.Close()
-
 	cfg := NewOAuth2Config("cid", "", "")
-	cfg.TokenURL = tokenSrv.URL
+	cfg.TokenURL = "https://api.test.invalid/2/oauth2/token"
+	cfg.HTTP = newHandlerClient(fx.handler(t))
 	auth := NewOAuth2(cfg, &Token{AccessToken: "old", RefreshToken: "r0", Expiry: time.Now().Add(-time.Hour)}, nil)
 
-	err := auth.Authorize(context.Background(), httptest.NewRequest(http.MethodGet, "/", nil))
+	err := auth.Authorize(t.Context(), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	if !errors.Is(err, purge.ErrFatal) {
 		t.Errorf("err = %v, want fatal (run xscrub login again)", err)
 	}
 }
 
 func TestConfidentialClientUsesBasicAuth(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cfg := NewOAuth2Config("cid", "shh", "")
+	cfg.TokenURL = "https://api.test.invalid/2/oauth2/token"
+	cfg.HTTP = newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
 		if id, secret, ok := r.BasicAuth(); !ok || id != "cid" || secret != "shh" {
 			t.Errorf("missing basic auth for confidential client")
 		}
 		io.WriteString(w, `{"access_token":"a","expires_in":60}`)
-	}))
-	defer srv.Close()
-	cfg := NewOAuth2Config("cid", "shh", "")
-	cfg.TokenURL = srv.URL
-	if _, err := cfg.Refresh(context.Background(), "r"); err != nil {
+	})
+	if _, err := cfg.Refresh(t.Context(), "r"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -224,5 +294,125 @@ func TestTokenHasScopes(t *testing.T) {
 	}
 	if !slices.Contains(Scopes, "follows.write") {
 		t.Error("login must ask for follows.write")
+	}
+}
+
+func TestOAuth2Revoke(t *testing.T) {
+	cfg := NewOAuth2Config("cid", "", "")
+	cfg.RevokeURL = "https://api.test.invalid/2/oauth2/revoke"
+	cfg.HTTP = newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.PostForm.Get("token") == "bad" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	if err := cfg.Revoke(t.Context(), "good", "access_token"); err != nil {
+		t.Errorf("Revoke good: %v", err)
+	}
+	if err := cfg.Revoke(t.Context(), "bad", "access_token"); err == nil {
+		t.Error("Revoke bad: expected error")
+	}
+}
+
+func TestOAuth2RefreshEdgeCasesAndConcurrency(t *testing.T) {
+	cfg := NewOAuth2Config("cid", "", "")
+	cfg.TokenURL = "https://api.test.invalid/2/oauth2/token"
+
+	// Missing refresh token is fatal.
+	noRefresh := NewOAuth2(cfg, &Token{AccessToken: "old", Expiry: time.Now().Add(-time.Hour)}, nil)
+	if err := noRefresh.ForceRefresh(t.Context()); !errors.Is(err, purge.ErrFatal) {
+		t.Errorf("missing refresh token: err = %v, want fatal", err)
+	}
+
+	// Failing Save callback is fatal because X has already rotated the token.
+	fx := &fakeX{}
+	cfg.HTTP = newHandlerClient(fx.handler(t))
+	saveFail := NewOAuth2(cfg, &Token{AccessToken: "old", RefreshToken: "r0", Expiry: time.Now().Add(-time.Hour)},
+		func(*Token) error { return errors.New("disk full") })
+	if err := saveFail.ForceRefresh(t.Context()); !errors.Is(err, purge.ErrFatal) {
+		t.Errorf("save failure: err = %v, want fatal", err)
+	}
+
+	// Concurrent Authorize calls serialize refresh safely under -race.
+	fx2 := &fakeX{}
+	cfg.HTTP = newHandlerClient(fx2.handler(t))
+	auth := NewOAuth2(cfg, &Token{AccessToken: "old", RefreshToken: "r0", Expiry: time.Now().Add(-time.Hour)}, nil)
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+			if err := auth.Authorize(t.Context(), req); err != nil {
+				t.Errorf("Authorize: %v", err)
+			}
+			if got := req.Header.Get("Authorization"); got != "Bearer a1" {
+				t.Errorf("Authorization = %q, want Bearer a1", got)
+			}
+		})
+	}
+	wg.Wait()
+	if fx2.issued != 1 {
+		t.Errorf("concurrent expired Authorize refreshed %d times, want 1", fx2.issued)
+	}
+}
+
+func TestLoginEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{"declined", "error=access_denied&error_description=nope&state=", "declined"},
+		{"missing code", "state=", "no authorization code"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln := newMemListener()
+			cfg := NewOAuth2Config("cid", "", "http://127.0.0.1:8765/callback")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			open := func(authURL string) error {
+				u, _ := url.Parse(authURL)
+				q := u.Query()
+				target := q.Get("redirect_uri") + "?" + tc.query + url.QueryEscape(q.Get("state"))
+				if _, _, err := getCallback(ctx, ln.client(), target); err != nil {
+					cancel()
+					return err
+				}
+				return nil
+			}
+			_, err := login(ctx, cfg, open, io.Discard, memListenFn(ln))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	// Context cancellation stops login cleanly when open is nil (-no-browser).
+	ln := newMemListener()
+	cfg := NewOAuth2Config("cid", "", "http://127.0.0.1:8765/callback")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := login(ctx, cfg, nil, io.Discard, memListenFn(ln)); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled login: err = %v, want context.Canceled", err)
+	}
+
+	// Loopback validation.
+	for host, want := range map[string]bool{
+		"localhost": true, "127.0.0.1": true, "::1": true, "example.com": false, "10.0.0.1": false, "": false,
+	} {
+		if got := isLoopback(host); got != want {
+			t.Errorf("isLoopback(%q) = %v, want %v", host, got, want)
+		}
+	}
+
+	// listen binds an ephemeral loopback port and can be closed cleanly.
+	u, _ := url.Parse("http://127.0.0.1:0/callback")
+	lns, err := listen(t.Context(), u)
+	if err != nil {
+		t.Fatalf("listen(127.0.0.1:0): %v", err)
+	}
+	for _, l := range lns {
+		l.Close()
 	}
 }

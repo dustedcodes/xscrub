@@ -57,7 +57,7 @@ func Snippet(b []byte) string {
 // ResetTime reads X's x-rate-limit-reset header (Unix seconds), or falls
 // back to now+fallback when it is missing or malformed.
 func ResetTime(h http.Header, now time.Time, fallback time.Duration) time.Time {
-	if s := h.Get("x-rate-limit-reset"); s != "" {
+	if s := h.Get("X-Rate-Limit-Reset"); s != "" {
 		if secs, err := strconv.ParseInt(s, 10, 64); err == nil && secs > 0 {
 			return time.Unix(secs, 0)
 		}

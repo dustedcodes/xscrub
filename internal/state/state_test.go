@@ -1,8 +1,10 @@
 package state
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -12,6 +14,14 @@ func TestStoreResumes(t *testing.T) {
 	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Security invariant: progress file must be owner-only (0600).
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("state file mode = %o, want 600", perm)
 	}
 	if err = s.Record("post:1", "deleted"); err != nil {
 		t.Fatal(err)
@@ -41,6 +51,47 @@ func TestStoreResumes(t *testing.T) {
 	}
 	if !done["post:1"] || !done["post:3"] || len(done) != 2 {
 		t.Errorf("done = %v, want post:1 and post:3", done)
+	}
+}
+
+func TestStoreConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.jsonl")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			key := fmt.Sprintf("post:%d", i)
+			if rerr := s.Record(key, "removed"); rerr != nil {
+				t.Errorf("Record(%s): %v", key, rerr)
+			}
+			if !s.Done(key) {
+				t.Errorf("Done(%s) = false after Record", key)
+			}
+		})
+	}
+	wg.Wait()
+
+	done, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 20 {
+		t.Errorf("read %d keys, want 20", len(done))
+	}
+}
+
+func TestReadAndOpenErrors(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Read(dir); err == nil {
+		t.Error("expected error reading a directory as state file")
+	}
+	if _, err := Open(dir); err == nil {
+		t.Error("expected error opening a directory as state file")
 	}
 }
 
